@@ -27,6 +27,7 @@ import { ServerManager } from "../src/server-manager.js";
 import { ToolBridge } from "../src/tool-bridge.js";
 import { ResourceBridge } from "../src/resource-bridge.js";
 import { ConnectionCoordinator } from "../src/connection-coordinator.js";
+import { McpError } from "../src/errors.js";
 import type { ServerConfig } from "../src/config.js";
 import type { ExtensionUIContext, RegisteredMcpServer } from "@earendil-works/pi-coding-agent";
 import { createMockExtension, createMockContext } from "./helpers/mock-extension.js";
@@ -86,6 +87,88 @@ async function createChangeHarness(options?: {
     },
   };
 }
+
+describe("session_start event identity (#344)", () => {
+  for (const scenario of [
+    { name: "skips the same event object twice", events: [0, 0], expectedStarts: 1 },
+    { name: "handles distinct equal-looking events", events: [0, 1], expectedStarts: 2 },
+    { name: "handles the same object again after shutdown", events: [0, 0], shutdown: true, expectedStarts: 2 },
+    { name: "compares only the previous event", events: [0, 1, 0], expectedStarts: 3 },
+  ]) {
+    it(scenario.name, async (t) => {
+      const start = t.mock.method(ServerManager.prototype, "startServer", async () => {
+        throw new McpError("eager start failed", "bad", "connection");
+      });
+      const notifications: string[] = [];
+      const servers = [serverEntry("bad", { exposure: "codemode" })];
+      const harness = await createChangeHarness({
+        servers,
+        hasUI: true,
+        ui: { notify: (message) => { notifications.push(message); } },
+      });
+      const events = [{}, {}];
+      try {
+        for (const [index, eventId] of scenario.events.entries()) {
+          if (scenario.shutdown && index === 1) {
+            await harness.mockExt.events.get("session_shutdown")({}, harness.ctx);
+          }
+          await harness.mockExt.events.get("session_start")(events[eventId], harness.ctx);
+          // A later discovery warning must stay suppressed until a new start event.
+          await harness.emitChange(servers);
+        }
+        assert.equal(start.mock.callCount(), scenario.expectedStarts, "one eager attempt per accepted event");
+        assert.equal(
+          notifications.filter((message) => message.includes("Failed to start bad")).length,
+          scenario.expectedStarts,
+          "one failure notice per accepted event",
+        );
+        assert.equal(
+          notifications.filter((message) => message.includes("neither is active")).length,
+          scenario.expectedStarts,
+          "discovery warnings reset only for an accepted event",
+        );
+      } finally {
+        await harness.cleanup();
+      }
+    });
+  }
+
+  it("skips a duplicate while the first session_start is still in flight", async (t) => {
+    let release!: () => void;
+    let entered!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    const start = t.mock.method(ServerManager.prototype, "startServer", async () => {
+      entered();
+      await gate;
+      throw new McpError("eager start failed", "bad", "connection");
+    });
+    const notifications: string[] = [];
+    const harness = await createChangeHarness({
+      servers: [serverEntry("bad")],
+      hasUI: true,
+      ui: { notify: (message) => { notifications.push(message); } },
+    });
+    const event = {};
+    const first = harness.mockExt.events.get("session_start")(event, harness.ctx);
+    try {
+      await started;
+      const duplicate = harness.mockExt.events.get("session_start")(event, harness.ctx);
+      release();
+      await Promise.all([first, duplicate]);
+      assert.equal(start.mock.callCount(), 1, "the duplicate must not queue another eager attempt");
+      assert.equal(
+        notifications.filter((message) => message.includes("Failed to start bad")).length,
+        1,
+        "the duplicate must not repeat the failure notice",
+      );
+    } finally {
+      release();
+      await first;
+      await harness.cleanup();
+    }
+  });
+});
 
 describe("mcp_servers_change reconciliation (#216)", () => {
   it("never resurrects a server unregistered by a concurrent change event", async () => {

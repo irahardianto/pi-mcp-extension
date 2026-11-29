@@ -6,6 +6,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- Ignore consecutive `session_start` deliveries carrying the same event object in Pi 1.3.0 RPC mode, preventing duplicate eager-server start attempts, config-error notifications, and discovery-warning resets (#344). Overlapping duplicates join the in-flight startup, distinct events still run, and shutdown resets the duplicate guard.
+
 ## [1.16.14] - 2026-12-13
 
 ### Fixed
