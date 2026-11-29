@@ -10,6 +10,7 @@
 import type {
   ExtensionAPI,
   ExtensionContext,
+  SessionStartEvent,
 } from "@earendil-works/pi-coding-agent";
 import { join } from "node:path";
 import { agentDir } from "./config.js";
@@ -170,7 +171,12 @@ export default async function (
   resources.setAuthErrorCallback(handleAuthError);
 
   // ── 3. Session lifecycle ──────────────────────────────────────────────────
-  pi.on("session_start", (_event, ctx: ExtensionContext) => {
+  let previousSessionStartEvent: SessionStartEvent | undefined;
+  pi.on("session_start", (event, ctx: ExtensionContext) => {
+    // WHY: Pi 1.3.0 RPC can emit the same event object twice. Remember it before
+    // dispatch so an overlapping duplicate cannot restart the lifecycle either.
+    if (event === previousSessionStartEvent) return;
+    previousSessionStartEvent = event;
     bridge.clearPreTreeSnapshot();
     seenDiscoveryWarnings.clear();
     return lifecycle.handleSessionStart(ctx);
@@ -206,6 +212,7 @@ export default async function (
   pi.on("before_provider_request", (event) => bridge.orderPayloadTools(event.payload));
 
   pi.on("session_shutdown", async (event, ctx: ExtensionContext) => {
+    previousSessionStartEvent = undefined;
     const isReload = event?.reason === "reload";
     bridge.clearPreTreeSnapshot();
     bridge.setReloadShutdown(isReload);
