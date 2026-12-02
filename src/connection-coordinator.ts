@@ -10,11 +10,12 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { McpConfig, ServerConfig } from "./config.js";
 import type { ManagedServer, ServerManager } from "./server-manager.js";
 import type { ToolBridge } from "./tool-bridge.js";
-import { McpError, AuthCancelledError, AuthRequiredError, AuthLockError, type CancellationPhase } from "./errors.js";
+import { McpError, AuthCancelledError, AuthRequiredError, type CancellationPhase } from "./errors.js";
 import { shouldSkipInteractivePreStart } from "./auth-challenge.js";
 import {
   formatErrorMessage,
   promptStartupAuth,
+  runAuthorizationWithLockStatus,
   startupAuthNowOption,
   waitForQueueTurn,
 } from "./startup-auth.js";
@@ -558,16 +559,11 @@ export class ConnectionCoordinator {
   ): Promise<void> {
     const { serverName, ctx, controller, reset } = params;
     this._ensureActive(controller.signal, serverName);
-    try {
-      await this.deps.authorize(serverName, ctx, controller.signal, reset);
-    } catch (err) {
-      // Interactive authorization runs outside ServerManager, so its lock errors
-      // otherwise never reach the status views. Ignore cancelled/superseded attempts.
-      if (err instanceof AuthLockError && !controller.signal.aborted) {
-        this.deps.manager.recordServerError(serverName, err);
-      }
-      throw err;
-    }
+    await runAuthorizationWithLockStatus(
+      () => this.deps.authorize(serverName, ctx, controller.signal, reset),
+      (error) => this.deps.manager.recordServerError(serverName, error),
+      controller.signal,
+    );
     this._ensureActive(controller.signal, serverName);
     entry.phase = "connection";
     try {
