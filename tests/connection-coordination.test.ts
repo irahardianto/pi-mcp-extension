@@ -20,6 +20,7 @@ import { ToolBridge, type PiExtensionAPI } from "../src/tool-bridge.js";
 import { AuthRequiredError, McpOAuthProvider, acquireAuthLock, getAuthStatus, resetAuth } from "../src/oauth-provider.js";
 import { ConnectionCoordinator } from "../src/connection-coordinator.js";
 import { McpError, AuthCancelledError, AuthLockError } from "../src/errors.js";
+import { classifyFailure, formatFailureHint, formatStatusError } from "../src/server-status.js";
 import { setDiagnosticUi } from "../src/debug-log.js";
 import type { McpConfig } from "../src/config.js";
 
@@ -89,6 +90,8 @@ describe("authorization lock status (issue #356)", () => {
       await assert.rejects(coordinator.connect("locked", ctx, { reset }), (error: unknown) => error === authLocked);
       const lastError = manager.getServer("locked")?.lastError;
       assert.equal(lastError, authLocked, "lock error must remain available for /mcp and mcp_status");
+      assert.match(formatStatusError(lastError) ?? "", /Another Pi process is authorizing/);
+      assert.match(formatFailureHint(classifyFailure(lastError ?? null), "locked") ?? "", /another Pi process/);
     });
   }
 });
