@@ -15,6 +15,7 @@ import { shouldSkipInteractivePreStart } from "./auth-challenge.js";
 import {
   formatErrorMessage,
   promptStartupAuth,
+  runAuthorizationWithLockStatus,
   startupAuthNowOption,
   waitForQueueTurn,
 } from "./startup-auth.js";
@@ -558,7 +559,11 @@ export class ConnectionCoordinator {
   ): Promise<void> {
     const { serverName, ctx, controller, reset } = params;
     this._ensureActive(controller.signal, serverName);
-    await this.deps.authorize(serverName, ctx, controller.signal, reset);
+    await runAuthorizationWithLockStatus(
+      () => this.deps.authorize(serverName, ctx, controller.signal, reset),
+      (error) => this.deps.manager.recordServerError(serverName, error),
+      controller.signal,
+    );
     this._ensureActive(controller.signal, serverName);
     entry.phase = "connection";
     try {
