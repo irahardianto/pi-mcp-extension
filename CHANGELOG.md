@@ -6,6 +6,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- When another Pi process holds an OAuth authorization lock, preserve and report the competing-lock error in both `/mcp <name>` and `mcp_status`, including after `/mcp:auth --reset`, rather than incorrectly advising reauthorization or omitting the failure (#356).
+
+### Security
+- Refresh vulnerable transitive dependency locks for `cross-spawn`, `minimatch`, and `ws`, including `minimatch`'s updated glob matcher dependency.
+
 ## [1.16.8] - 2026-11-28
 
 ### Fixed
