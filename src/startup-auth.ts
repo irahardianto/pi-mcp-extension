@@ -8,9 +8,29 @@
  */
 
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { McpError, AuthCancelledError } from "./errors.js";
+import { McpError, AuthCancelledError, AuthLockError } from "./errors.js";
 import { redactSecrets } from "./secret-redaction.js";
 import { sanitizeTerminalText } from "./terminal-text.js";
+
+/**
+ * Record a competing Pi process's authorization lock for status reporting.
+ * Authentication itself runs outside ServerManager, and cancelled attempts
+ * must not overwrite the state of a superseding connection.
+ */
+export async function runAuthorizationWithLockStatus(
+  authorize: () => Promise<void>,
+  recordLockError: (error: AuthLockError) => void,
+  signal: AbortSignal,
+): Promise<void> {
+  try {
+    await authorize();
+  } catch (err) {
+    if (err instanceof AuthLockError && !signal.aborted) {
+      recordLockError(err);
+    }
+    throw err;
+  }
+}
 
 export const startupAuthNowOption = "Authorize now";
 export const startupAuthLaterOption = "Not now";
