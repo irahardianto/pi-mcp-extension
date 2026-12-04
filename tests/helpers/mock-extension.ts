@@ -137,7 +137,7 @@ export function createMockExtension(options?: {
     setActiveTools: (names) => {
       active = names;
     },
-    getMcpServers: () => mcpServers as unknown as Array<{ name: string; config: Record<string, unknown>; extensionPath: string }>,
+    getMcpServers: () => mcpServers,
   });
 
   return {

@@ -117,7 +117,8 @@ function consumeNextChunk(text: string, index: number): ConsumedChunk {
  */
 export function stripJsonComments(text: string): string {
   let out = "";
-  let index = 0;
+  // A UTF-8 BOM is common in Windows-saved JSON files but invalid for JSON.parse.
+  let index = text.charCodeAt(0) === 0xfeff ? 1 : 0;
 
   while (index < text.length) {
     const consumed = consumeNextChunk(text, index);

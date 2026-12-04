@@ -987,7 +987,7 @@ describe("convertJsonSchemaToTypebox", () => {
           { name: "run", description: "run", parameters },
           { type: "toolCall", id: "call_2", name: "run", arguments: { command: ["ls", "nope"] } },
         ),
-      /command\.1: must be integer/,
+      /command\.1: (?:must be|expected) integer/,
       "rest elements are still validated against the rest schema",
     );
     // Rest elements are validated but not Value.Convert-coerced — TypeBox's tuple converter
@@ -999,7 +999,7 @@ describe("convertJsonSchemaToTypebox", () => {
           { name: "run", description: "run", parameters },
           { type: "toolCall", id: "call_3", name: "run", arguments: { command: ["ls", "5"] } },
         ),
-      /command\.1: must be integer/,
+      /command\.1: (?:must be|expected) integer/,
     );
 
     // `items: true` admits anything, `items: false` closes the tuple, and an absent rest
@@ -1029,7 +1029,7 @@ describe("convertJsonSchemaToTypebox", () => {
           { name: "run", description: "run", parameters: closedTupleParameters },
           { type: "toolCall", id: "call_4", name: "run", arguments: { v: ["a", 1] } },
         ),
-      /v\.1: schema is false/,
+      /v\.1: (?:schema is false|no value is allowed here)/,
       "an explicit items: false still closes the tuple",
     );
     const noRest = convertJsonSchemaToTypebox({
@@ -1117,7 +1117,7 @@ describe("convertJsonSchemaToTypebox", () => {
           { name: "run", description: "run", parameters: refParameters },
           { type: "toolCall", id: "call_6", name: "run", arguments: { v: ["a", { n: "x" }] } },
         ),
-      /v\.1\.n: must be integer/,
+      /v\.1\.n: (?:must be|expected) integer/,
     );
   });
 
@@ -1237,7 +1237,7 @@ describe("convertJsonSchemaToTypebox", () => {
             arguments: { slug: "BAD!", letters: "Alpha" },
           },
         ),
-      /slug: must match pattern/,
+      /slug: (?:must match pattern|expected to match)/,
     );
   });
 
@@ -1358,7 +1358,7 @@ describe("convertJsonSchemaToTypebox", () => {
             arguments: { toString: 999, constructor: "not-a-num" },
           },
         ),
-      /constructor: must be number/,
+      /constructor: (?:must be|expected) number/,
     );
   });
 });
