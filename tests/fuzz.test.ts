@@ -36,6 +36,7 @@ import {
   orderUnionMembers,
   convertJsonSchemaToTypebox,
 } from "../src/schema-convert.js";
+import { Compile } from "typebox/compile";
 import {
   buildToolName,
   convertMcpContent,
@@ -725,6 +726,103 @@ describe("fuzz: orderUnionMembers & convertJsonSchemaToTypebox", () => {
             isNullSchema(arrSchema.items.anyOf[0]!),
             "Nested array items union must place null first",
           );
+        },
+      ),
+      testOptions(),
+    );
+  });
+
+  it("convertJsonSchemaToTypebox output compiles cleanly under TypeBox for arbitrary pattern strings (#329)", () => {
+    const trickyPatterns = fc.oneof(
+      arbitraryString,
+      fc.constantFrom(
+        "(?i)^[a-z]+$",
+        "\\A[a-z0-9-]+\\z",
+        "^[\\w-\\.]+$",
+        "([a-z",
+        "^[a-z0-9_-]+$",
+        "\\p{L}+",
+        "",
+      ),
+    );
+
+    fc.assert(
+      fc.property(trickyPatterns, (pattern) => {
+        const schema = {
+          type: "object",
+          properties: {
+            direct: { type: "string", pattern },
+            nested: {
+              type: "object",
+              properties: { inner: { type: "string", pattern } },
+            },
+            nullable: { type: ["string", "null"], pattern },
+          },
+        };
+        const converted = convertJsonSchemaToTypebox(schema);
+        assert.doesNotThrow(() => Compile(converted));
+      }),
+      testOptions(),
+    );
+  });
+
+  it("convertJsonSchemaToTypebox and buildMcpResultSchema preserve Object.prototype property names and survive prototype-named types (#330)", () => {
+    const protoKeyArb = fc.constantFrom(
+      "toString",
+      "constructor",
+      "valueOf",
+      "hasOwnProperty",
+      "prototype",
+      "__proto__",
+    );
+    const propTypeArb = fc.constantFrom("string", "number", "boolean", "toString", "constructor", "__proto__");
+
+    fc.assert(
+      fc.property(
+        fc.uniqueArray(protoKeyArb, { minLength: 1, maxLength: 6 }),
+        propTypeArb,
+        fc.boolean(),
+        (keys, propType, requiredNested) => {
+          const propsEntries = keys.map((k) => [k, { type: propType }] as const);
+          const nestedObj = Object.fromEntries(propsEntries);
+          const defsObj = Object.fromEntries(keys.map((k) => [k, { type: "string" }] as const));
+          const schema: Record<string, unknown> = {
+            type: "object",
+            $defs: defsObj,
+            properties: {
+              ...Object.fromEntries(keys.map((k) => [k, { $ref: `#/$defs/${k}` }] as const)),
+              nested: {
+                type: "object",
+                properties: nestedObj,
+              },
+            },
+            ...(requiredNested ? { required: ["nested"] } : {}),
+          };
+
+          const converted = convertJsonSchemaToTypebox(schema) as unknown as {
+            properties: Record<string, unknown>;
+          };
+          assert.equal(Object.getPrototypeOf(converted.properties), Object.prototype);
+          for (const key of keys) {
+            assert.equal(Object.hasOwn(converted.properties, key), true);
+          }
+          const nestedProps = (
+            converted.properties["nested"] as { properties: Record<string, unknown> }
+          ).properties;
+          assert.equal(Object.getPrototypeOf(nestedProps), Object.prototype);
+          for (const key of keys) {
+            assert.equal(Object.hasOwn(nestedProps, key), true);
+          }
+
+          const resultSchema = buildMcpResultSchema(schema) as {
+            properties: { structuredContent: Record<string, unknown> };
+          };
+          const scProps = resultSchema.properties.structuredContent["properties"] as Record<string, unknown>;
+          const scDefs = resultSchema.properties.structuredContent["$defs"] as Record<string, unknown>;
+          for (const key of keys) {
+            assert.equal(Object.hasOwn(scProps, key), true);
+            assert.equal(Object.hasOwn(scDefs, key), true);
+          }
         },
       ),
       testOptions(),
@@ -1680,6 +1778,78 @@ describe("fuzz: resource bridge & /mcp:resources", () => {
     );
   });
 
+  it("convertMcpContent and convertResourceContents never throw on arbitrary image blocks/blobs and only emit atob-safe base64 + canonical raster MIME", () => {
+    const supportedRasterMimes = new Set([
+      "image/png",
+      "image/jpeg",
+      "image/gif",
+      "image/webp",
+      "image/bmp",
+      "image/x-ms-bmp",
+      "image/tiff",
+    ]);
+    const mimeArb = fc.oneof(
+      fc.anything(),
+      arbitraryString,
+      fc.constantFrom(
+        "image/png; charset=binary",
+        "IMAGE/JPG",
+        "image/svg+xml; charset=utf-8",
+        "image/bmp",
+        "image/tiff",
+        "image/png\x1b[31m",
+        "image/x-icon\x1b[31m",
+      ),
+    );
+    const base64BytesArb = fc.uint8Array({ minLength: 0, maxLength: 64 }).map((b) => Buffer.from(b).toString("base64"));
+    const dataArb = fc.oneof(fc.anything(), arbitraryString, base64BytesArb);
+    const imageBlockArb = fc.record(
+      {
+        type: fc.constant("image" as const),
+        data: dataArb,
+        mimeType: mimeArb,
+      },
+      { requiredKeys: ["type"] },
+    );
+    const blobResourceArb = fc.record(
+      {
+        uri: fc.oneof(fc.anything(), arbitraryString),
+        blob: fc.oneof(arbitraryString, base64BytesArb),
+        mimeType: mimeArb,
+      },
+      { requiredKeys: ["blob"] },
+    );
+
+    const assertSafeBlock = (out: { type: "image"; data: string; mimeType: string } | { type: "text"; text: string }) => {
+      if (out.type === "image") {
+        assert.ok(supportedRasterMimes.has(out.mimeType), `unexpected mimeType: ${out.mimeType}`);
+        assert.ok(out.data.length > 0 && out.data.length % 4 === 0);
+        assert.match(out.data, /^[A-Za-z0-9+/]+={0,2}$/);
+        assert.doesNotThrow(() => atob(out.data));
+      } else {
+        assert.equal(out.type, "text");
+        if (out.text.startsWith("[Image omitted: ") || out.text.startsWith("[Binary resource: ")) {
+          assert.ok(!/[\x00-\x1f\x7f-\x9f]/.test(out.text));
+        } else {
+          // Decoded SVG text must never contain XML-illegal NUL bytes.
+          assert.ok(!out.text.includes("\0"));
+        }
+      }
+    };
+
+    fc.assert(
+      fc.property(imageBlockArb, blobResourceArb, (block, blobResource) => {
+        const [toolOut, embeddedOut] = convertMcpContent([block, { type: "resource", resource: blobResource }]);
+        const [resourceOut] = convertResourceContents([blobResource]);
+        assert.ok(toolOut && embeddedOut && resourceOut);
+        assertSafeBlock(toolOut);
+        assertSafeBlock(resourceOut);
+        assert.deepEqual(embeddedOut, resourceOut);
+      }),
+      testOptions(),
+    );
+  });
+
   it("sanitizeServerInstructions strips controls, masks credentials, bounds to <= 500 chars, and is idempotent", () => {
     fc.assert(
       fc.property(
@@ -2485,9 +2655,12 @@ describe("fuzz: renderMcpServersSection, buildMcpResultSchema, and buildMcpScrip
     fc.assert(
       fc.property(
         uniqueServersArb,
-        fc.option(fc.array(fc.constantFrom("read", "codemode", "tool_search"), { maxLength: 3 }), {
-          nil: undefined,
-        }),
+        fc.option(
+          fc.uniqueArray(fc.constantFrom("read", "codemode", "tool_search", "mcp_connect", "mcp_status"), {
+            maxLength: 5,
+          }),
+          { nil: undefined },
+        ),
         secretValArb,
         (servers, activeTools, rawSecret) => {
           const credPair = ["api_key", rawSecret].join("=");
@@ -2513,6 +2686,16 @@ describe("fuzz: renderMcpServersSection, buildMcpResultSchema, and buildMcpScrip
             assert.ok(forward.length <= MAX_SERVERS_SECTION_CHARS);
             assert.ok(!forward.includes("\u001b"), "ANSI escapes must be stripped");
             assert.ok(!forward.includes(rawSecret), "Injected credential value must be redacted");
+            // WHY: `mcp_connect` needs an exact configured name, so a literal hint argument must
+            // be one; `mcp_status` must never be suggested while it is inactive (#342).
+            const disconnectedNames = new Set(servers.filter((s) => !s.connected).map((s) => s.name));
+            for (const match of forward.matchAll(/not connected — mcp_connect ("(?:[^"\\]|\\.)*")\)/g)) {
+              const argument = JSON.parse(match[1]!) as string;
+              assert.ok(disconnectedNames.has(argument), `mcp_connect hint ${match[1]} must be an exact disconnected server name`);
+            }
+            if (activeTools !== undefined && !activeTools.includes("mcp_status")) {
+              assert.ok(!forward.includes("check mcp_status"), "mcp_status must not be suggested while inactive");
+            }
           }
         },
       ),

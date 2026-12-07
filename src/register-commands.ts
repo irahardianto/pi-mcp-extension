@@ -8,6 +8,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import {
+  authArgumentCompletions,
   parseAuthArguments,
   parseResourceArguments,
   serverNameCompletions,
@@ -92,22 +93,36 @@ async function handleMcpStart(
   ctx: ExtensionCommandContext,
   deps: RegisterCommandsDeps,
 ): Promise<void> {
-  const { manager, coordinator } = deps;
+  const { manager, coordinator, bridge } = deps;
   const serverName = args.trim();
   if (!serverName) {
     ctx.ui.notify("Usage: /mcp:start <server-name>", "error");
     return;
   }
-  if (!manager.getServer(serverName)) {
+  const server = manager.getServer(serverName);
+  if (!server) {
     ctx.ui.notify(`pi-mcp: No server named "${serverName}"`, "error");
     return;
   }
   try {
     await coordinator.connect(serverName, ctx);
-    ctx.ui.notify(`pi-mcp: Started ${serverName}`, "info");
+    bridge.restoreTreeDeactivatedDirectTools(serverName);
+    const inactiveDirect = bridge.getInactiveDirectTools(serverName);
+    if (inactiveDirect.length > 0) {
+      ctx.ui.notify(
+        `pi-mcp: Started ${serverName}, but ${inactiveDirect.length} direct tool(s) remain inactive — run /mcp ${serverName} for details`,
+        "warning",
+      );
+    } else {
+      ctx.ui.notify(`pi-mcp: Started ${serverName}`, "info");
+    }
   } catch (err) {
     if (err instanceof AuthCancelledError) {
-      ctx.ui.notify(`pi-mcp: ${sanitizeTerminalText(err.message)}`, "info");
+      const message =
+        server.config.auth && err.phase === "auth"
+          ? err.message
+          : `Connection cancelled for ${serverName}`;
+      ctx.ui.notify(`pi-mcp: ${sanitizeTerminalText(message)}`, "info");
       return;
     }
     const msg = formatErrorMessage(err);
@@ -331,7 +346,7 @@ export function registerCommands(pi: ExtensionAPI, deps: RegisterCommandsDeps): 
   pi.registerCommand("mcp:auth", {
     description: "Connect with OAuth; use /mcp:auth <name> --reset to discard stored credentials.",
     handler: (args, ctx) => handleMcpAuth(args, ctx, deps),
-    getArgumentCompletions: (prefix) => serverNameCompletions(prefix, manager.getAllServers(), { authOnly: true }),
+    getArgumentCompletions: (prefix) => authArgumentCompletions(prefix, manager.getAllServers()),
   });
 
   // ── 7. /mcp:resources — list or read MCP resources ───────────────────────

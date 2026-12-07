@@ -9,6 +9,54 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 - Load `mcp.json` files that start with a UTF-8 byte order mark (#352).
 
+## [1.16.8] - 2026-11-28
+
+### Fixed
+- Cross-server tool name collisions no longer depend on connection order or live `tools/list_changed` timing (#331). Configured peers with identical sanitized stems (`my-srv` vs `my_srv`) deterministically award unhashed `<prefix>_<server>_<tool>` identifiers to the lossless/code-point winner while losing peers always hash; cross-server `_` boundary collisions (`a`/`b_c` vs `a_b`/`c`) symmetrically move both tools to their deterministic hashed names while hiding the ambiguous unhashed name, remembering prior unhashed ownership across transient `list_changed` withdrawals, preserving CLI `--tools` / `--exclude-tools` allowlisted hashed names on displacement, and resetting session-scoped collision state across non-reload session shutdowns.
+- Bridged MCP server tools can no longer overwrite or disable `pi-mcp-extension`'s built-in management/resource tools (`mcp_list_resources`, `mcp_read_resource`, `mcp_status`, `mcp_connect`) or peer extensions' tools (such as custom `toolPrefix` collisions) (#332). Reserved management names and foreign `pi.getAllTools()` tools are excluded from unhashed assignment while retired `hidden` placeholders of removed or withdrawn MCP servers remain reclaimable.
+- Navigating back with `/tree` (`session_before_tree` + `session_tree`) and then running `mcp_connect` or `/mcp:start` on an already-connected server now restores only the `direct` tools that `/tree` stripped, without overriding intentional restrictions applied by another extension or CLI `--tools` / `--exclude-tools` filters, and `/mcp:start` warns when any configured `direct` tools remain inactive (#333).
+
+## [1.16.7] - 2026-11-27
+
+### Fixed
+- The `<mcp_servers>` system prompt no longer hands the model an `mcp_connect` argument it can never match (#342). Disconnected indirect (`codemode` / `tool_search`) servers rendered `sanitizeNamespaceText(entry.name, 120)` as a literal `mcp_connect "<name>"` argument, but that sanitizer trims, collapses control characters, redacts secret-shaped text, and truncates — so an ordinary configured key such as `"basic calculator"`, `"secret:manager"`, `" trimmed-server "`, or one longer than 120 characters reached the prompt as `"basic [REDACTED]"` or `"long-server-xxx…"` and `mcp_connect` rejected it with `Unknown MCP server name` on the first turn. The hint now emits the literal argument only when sanitization leaves the configured name unchanged; otherwise it directs the model to `mcp_status` (which returns every configured name verbatim) for the exact name before calling `mcp_connect`, or only tells it to connect with `mcp_connect` when `mcp_status` is inactive. A rewritten name is never emitted as the `mcp_connect` argument; the sanitized, name-derived `namespace` still heads the server's bullet line exactly as before.
+
+## [1.16.6] - 2026-11-27
+
+### Fixed
+- Deterministic local `stdio` spawn errors (`ENOENT`, `EACCES`, `ENOEXEC`, `ENOTDIR`, `EISDIR`) now fail on the first attempt instead of spinning through the 49-second retry backoff schedule, while preserving retry backoff for transient `stdio` failures and HTTP `404` warmup responses (#335).
+- Live `stdio` MCP server process trees are now terminated synchronously on unhandled `SIGINT` (when no active host handler owns `SIGINT`, yielding to interactive TUI `Ctrl+Z` suspend and ignoring passive `signal-exit` wrappers) and on unexpected `process` `exit`, preventing orphaned wrapper/grandchild processes in headless `--mode rpc`, `--mode json`, and `--print` modes (#336).
+
+## [1.16.5] - 2026-11-27
+
+### Fixed
+- Per-server `mcp.json` validation errors and invalid/unknown Pi 1.3.0 partial project overrides no longer wipe out every healthy server across global and project configs (#337). Session loading (`loadSessionConfigWithOrigins`) still fails the whole file on I/O, JSON/JSONC syntax, non-object root/`mcpServers`, or invalid `settings`/`autoEnableCodemode`, while isolating individual `mcpServers.<name>` failures into per-server `Config error` notifications, dropping any global server whose project override or replacement is invalid rather than falling back to un-overridden global settings or same-named extension servers, and keeping all valid global, project, and extension-registered servers active. Strict `loadConfig()` and `loadConfigWithOrigins()` retain their throwing contract.
+
+## [1.16.4] - 2026-11-26
+
+### Fixed
+- Preserve `WWW-Authenticate` `403 insufficient_scope` step-up scopes, `resource_metadata` URLs, previously granted token scopes, and `config.auth.scope` across Streamable HTTP and legacy SSE re-authorization (#328). Previously, mid-session and initial-discovery `403 insufficient_scope` challenges (including `refresh_token`, `invalid_grant`, `tools/call`, `resources/read`, and `tools/list` paths) were discarded when stored tokens were cleared, causing `/mcp:auth` and `mcp_connect` to fall back to the baseline `401` probe scope in a loop, while header-only RFC 6750 `403` responses on legacy `sse` transports were misclassified as stream errors and retried in `_recover()`.
+- Omit non-Unicode (`/u`) or malformed regex `pattern` strings during MCP `inputSchema` → TypeBox conversion and wrap `Client`'s `outputSchema` Ajv validator so PCRE/Python/Go regexes (such as `(?i)^[a-z]+$`, `\A...\z`, `^[\w-\.]+$`, or unterminated expressions) no longer crash tool calls or fail `tools/list` for the entire server while valid `/u` patterns remain strictly enforced (#329).
+- Prevent `Object.prototype` key collisions (`toString`, `constructor`, `valueOf`, `hasOwnProperty`, `prototype`, `__proto__`) from dropping properties in `allOf` flattening, mutating local prototype chains, stripping own keys during TypeBox `Type.Optional` / `Type.Unsafe` cloning, or crashing tool registration when schemas declare prototype-named `type` strings (#330).
+- MCP `image` tool blocks and `image/*` blob resources now canonicalize MIME types (stripping `; ...` parameters, lowercasing, and normalizing `image/jpg` to `image/jpeg`), decode valid UTF-8 `image/svg+xml` payloads to text blocks, preserve supported raster and Photon-transcodable formats (`image/png`, `image/jpeg`, `image/gif`, `image/webp`, `image/bmp`, `image/x-ms-bmp`, `image/tiff`), and degrade empty, non-standard-base64, non-string, invalid-UTF-8 SVG, or unsupported `image/*` payloads into sanitized text summaries instead of poisoning session history across Bedrock, Anthropic, and OpenAI adapters (#334).
+- Honor `oauth.callbackPort` alongside a portless `oauth.callbackUrl`, validate `oauth.callbackPort` as an integer port (`1`–`65535`), and report invalid or conflicting ports as config errors with the server name and source (#338).
+
+## [1.16.3] - 2026-11-25
+
+### Fixed
+- Honor Pi's `--no-mcp` when this extension replaces `builtin:mcp`, skipping MCP initialization, event handlers, commands, and tools while respecting CLI flag values and the `--` separator (#339).
+- Report a connection cancellation when `/mcp:stop` interrupts `/mcp:start` outside interactive OAuth (both non-OAuth servers and OAuth servers cancelled before interactive authorization begins) (#358).
+
+## [1.16.2] - 2026-11-23
+
+### Fixed
+- Complete OAuth server names after `/mcp:auth --reset ` without dropping the reset flag (#357).
+
+## [1.16.1] - 2026-11-23
+
+### Fixed
+- MCP tool calls now show structured results when the server returns only empty or whitespace-only text blocks (#359).
+
 ## [1.16.0] - 2026-11-22
 
 ### Added

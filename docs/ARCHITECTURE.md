@@ -58,9 +58,9 @@ flowchart TD
 
 - The **entry** runs untrusted-safe bootstrap config loading (`loadBootstrapConfigState()`),
   constructs the collaborators, and registers
-  `session_start` / `mcp_servers_change` / `session_tree` / `input` / `before_agent_start` /
-  `tool_execution_end` / `before_provider_request` / `session_shutdown`, the `/mcp*`
-  commands, and the `mcp_status` / `mcp_connect` (`exposure: "model-only"`) and
+  `session_start` / `mcp_servers_change` / `session_before_tree` / `session_tree` / `input` /
+  `before_agent_start` / `tool_execution_end` / `before_provider_request` / `session_shutdown`,
+  the `/mcp*` commands, and the `mcp_status` / `mcp_connect` (`exposure: "model-only"`) and
   `mcp_list_resources` / `mcp_read_resource` tools. It registers them even when bootstrap
   config loading fails, so a later `session_start` in another directory can still load a
   valid project config.
@@ -73,7 +73,18 @@ flowchart TD
 - **ToolBridge** turns `tools/list` (`discoverServerTools()`) into Pi tools
   (`createPiToolDefinition()`, `executeMcpToolCall()`) and keeps them active/inactive as the
   server connects and disconnects (`planServerToolBatch()`, `reconcileLiveRefreshState()`,
-  `mergePendingRestoredTools()`, `planActiveToolReconciliation()`). Each tool's exposure is
+  `mergePendingRestoredTools()`, `planActiveToolReconciliation()`). Tool names are resolved
+  deterministically across both intra-server and cross-server collisions: peer servers sharing
+  a sanitized stem (`isCollidingServerStemLoser()`) award unhashed names only to the
+  lossless/code-point winner, cross-server `_` boundary collisions symmetrically hide the
+  ambiguous base name and move both tools to their deterministic hashed identifiers (tracking
+  `baseNameOwners` across transient `tools/list_changed` withdrawals, rebinding live
+  incumbents via `liveToolBindings`, promoting displaced `direct` tools when `--tools` /
+  `--exclude-tools` excluded only the unhashed base name, and resetting session-scoped
+  collision/ownership state via `resetSessionState()` on non-reload `session_shutdown`), and
+  `RESERVED_MANAGEMENT_TOOL_NAMES` plus foreign `pi.getAllTools()` entries
+  (`!bridgeRegisteredNames.has(name)`) keep built-in resource and peer-extension tools
+  protected without blocking retired MCP tools from reclaiming their names. Each tool's exposure is
   resolved from the server entry's `exposure` / `toolExposure` (`src/tool-exposure.ts`: exact
   raw-name key, then the first `*` pattern in declaration order, then the server default
   `direct`), attached to a sanitized, peer-disambiguated per-server `ToolNamespace`
@@ -95,12 +106,18 @@ flowchart TD
   enabled and connected indirect servers (`collectRequiredDiscoveryExposures()`), assessed
   against Pi's `--tools` / `--exclude-tools` filter (`assessRegisteredServerExposures()`),
   ensured on tool refreshes (`ensureDiscoveryTools()`), and restored on `session_tree`
-  without re-activating inactive `direct` tools; `before_agent_start` populates
+  without re-activating inactive `direct` tools (`session_before_tree` + `session_tree` record
+  only `/tree`-stripped `direct` tools into `treeDeactivatedDirectTools` across multi-hop
+  navigation so `mcp_connect` and `/mcp:start` can restore them once without overriding
+  another extension's restrictions); `before_agent_start` populates
   `systemPromptOptions.sections["mcp_servers"]` (`renderMcpServersSection()`) with matching
   peer-disambiguated namespace headers and symmetric `codemode` ↔ `tool_search` fallback (or
   omits it when neither reaching tool is active) so the model sees indirect MCP domains,
-  reach modes, and `mcp_connect` hints for disconnected servers (omitting disconnected
-  servers when `mcp_connect` itself is filtered out of active tools). `hidden` tools are
+  reach modes, and `mcp_connect` hints for disconnected servers whose configured name
+  survives sanitization unchanged (an altered name is never emitted as the argument: the
+  hint points at `mcp_status` for the exact name when that tool is active and only tells
+  the model to connect with `mcp_connect` when it is not, and disconnected servers are
+  omitted when `mcp_connect` itself is filtered out of active tools). `hidden` tools are
   registered inactive and never exposed; stopping/removing/withdrawing a tool snapshots
   `activeTools` before re-registering it as `hidden` (`toHiddenToolDefinition()`) and guards
   `execute` against stale calls, except during `session_shutdown` with `reason === "reload"`
@@ -167,7 +184,7 @@ what to do:
 - **auth-required** — `AuthRequiredError`, or a genuine 401 (during `initialize` and
   `tools/list`) / 403 `insufficient_scope`; invalidates stale tokens when applicable and
   raises `AuthRequiredError` so the coordinator can offer interactive authorization.
-- **fail** — a fast-fail `config` or `protocol` `McpError`; no retry.
+- **fail** — a fast-fail `config` or `protocol` `McpError`, or a deterministic local `stdio` spawn errno (`ENOENT`, `EACCES`, `ENOEXEC`, `ENOTDIR`, `EISDIR`); no retry.
 - **give-up** — `retryCount >= maxRetries`; wrap in an `McpError` (`timeout` or
   `connection`).
 - **retry** — wait `RETRY_DELAYS_MS[retryCount]` (capped at the last entry) and reconnect.
@@ -208,6 +225,12 @@ microtask; the generation guard prevents a stop during cleanup from being resurr
 deactivates tools, closes the client, and — for stdio — runs
 `ensurePidTerminated()` (SIGTERM → bounded wait → SIGKILL, for the PIDs that accept a signal)
 and then `destroyStdioStreams()`.
+While any live `stdio` `ChildProcess` is running, `instrumentStdioTransport()` also tracks its PID
+in the process-level `StdioExitGuard` (`src/stdio-exit-guard.ts`, untracked on `exit`, `close`, and
+`destroyStdioStreams()`), attaching `SIGINT` and `exit` listeners only while live PIDs exist so
+unhandled `SIGINT` or unexpected process exit in headless modes (`--mode rpc`, `--mode json`,
+`--print`) terminates tracked trees synchronously while yielding to active host `SIGINT` handlers
+(such as interactive TUI `Ctrl+Z` suspend) and discounting passive `signal-exit` wrappers.
 
 `ensurePidTerminated()` snapshots the child's descendant tree first
 (`/proc/<pid>/task/*/children` on Linux, `ps -A -o pid=,ppid=` on other POSIX systems — e.g. an
@@ -253,8 +276,8 @@ sequenceDiagram
     Pi->>Entry: session_start(ctx)
     Entry->>Life: handleSessionStart(ctx)
     Life->>Coord: setActiveContext(ctx)
-    Life->>Cfg: loadConfigWithOrigins(cwd, globalPath, includeProjectConfig = isProjectTrusted())
-    Cfg-->>Life: merged McpConfig + origins or McpError
+    Life->>Cfg: loadSessionConfigWithOrigins(cwd, globalPath, includeProjectConfig = isProjectTrusted())
+    Cfg-->>Life: merged McpConfig + origins + serverErrors + suppressedServers or McpError
     alt config invalid
         Life->>Coord: teardown(ctx)
         Life->>Bridge: updateSettings(default settings)
@@ -275,7 +298,7 @@ sequenceDiagram
     Pi->>Entry: mcp_servers_change(event, ctx)
     Entry->>Life: handleServersChange(event, ctx)
     Life->>Coord: setActiveContext(ctx)
-    Life->>Life: collectRegisteredServers(entries, fileConfig)
+    Life->>Life: collectRegisteredServers(entries, fileConfig, onError, suppressedFileServers)
     loop removed or changed servers
         Life->>Coord: cancelServer(name)
         Life->>Bridge: removeServer(name)
@@ -301,8 +324,15 @@ Key behaviors:
 
 - **Project trust.** `includeProjectConfig` is `ctx.isProjectTrusted()` on
   `session_start`; bootstrap and untrusted projects never read `<cwd>/.pi/mcp.json`.
-- **Invalid config** still tears down the previous session's servers, tools, prompts,
-  and status, then rebuilds from empty defaults rather than leaving stale state active.
+- **Invalid config.** Whole-file failures (I/O, JSON/JSONC syntax, non-object root or
+  `mcpServers`, or invalid `settings` / `autoEnableCodemode`) still tear down the previous
+  session's servers, tools, prompts, and status, then rebuild from empty defaults rather
+  than leaving stale state active. Individual `mcpServers.<name>` validation errors and
+  invalid/unknown project overrides are isolated into per-server `Config error`
+  notifications (`loadSessionConfigWithOrigins`), dropping any global or full project entry
+  whose validation fails (`suppressedServers`) rather than falling back to global or
+  same-named extension registrations, while keeping all healthy sibling servers (and
+  extension-only servers targeted by a stale partial project override) active.
 - **Config changed** tears everything down, applies `ToolBridge.updateSettings`, and
   rebuilds the server map from the new config.
 - **Config identical** still refreshes roots: `ServerManager.updateCwd()` notifies ready
@@ -492,13 +522,7 @@ Behavior:
 - **Extension-registered servers** from `pi.registerMcpServer()` are collected on
   bootstrap and on every `mcp_servers_change`; a same-named `mcp.json` entry takes
   precedence.
-- **Provenance.** `loadConfigWithOrigins()` returns the merged config plus the winning
-  file origin per server (`global` or `project`); `SessionLifecycle` merges in the
-  registered extension server names (`withExtensionServers`) and keeps that record for
-  the current session. `/mcp <name>` and `mcp_status` report it as `Source` / `source`, and a
-  skipped project config renders as `Project config: not loaded (<path>)` instead of
-  silently missing servers. `loadConfig()` remains the thin wrapper that returns only
-  the merged config.
+- **Provenance & per-server isolation.** `loadSessionConfigWithOrigins()` isolates individual `mcpServers.<name>` validation errors and invalid/unknown project overrides into `serverErrors` (without duplicating an already-reported global error against `.pi/mcp.json` when a valid partial project override targets an invalid global server, and dropping failed global or full project entries via `suppressedServers` rather than falling back to global or same-named extension servers), while throwing `McpError("config")` only on whole-file errors; `loadConfigWithOrigins()` returns the merged config plus the winning file origin per server (`global` or `project`) and keeps the strict throwing contract. `SessionLifecycle` merges in the registered extension server names (`withExtensionServers`) and keeps that record for the current session. `/mcp <name>` and `mcp_status` report it as `Source` / `source`, and a skipped project config renders as `Project config: not loaded (<path>)` instead of silently missing servers. `loadConfig()` remains the thin wrapper that returns only the strictly validated merged config.
 
 ---
 

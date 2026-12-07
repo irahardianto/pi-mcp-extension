@@ -19,6 +19,50 @@ export function isPlainObject(value: unknown): value is Record<string, unknown> 
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+const INVALID_CALLBACK_PORT_MESSAGE = "oauth.callbackPort must be an integer between 1 and 65535";
+
+/** Validate `oauth.callbackPort` as an integer TCP port (`1..65535`). */
+function parseCallbackPort(value: unknown): number {
+  if (typeof value !== "number" || !Number.isInteger(value)) {
+    throw new McpError(INVALID_CALLBACK_PORT_MESSAGE, "<config>", "config");
+  }
+  if (value < 1 || value > 65535) {
+    throw new McpError(INVALID_CALLBACK_PORT_MESSAGE, "<config>", "config");
+  }
+  return value;
+}
+
+/** Fill in a missing `callbackUrl` port; a different explicit port is a config error. */
+function combineCallbackAliases(callbackUrl: string, callbackPort: number): string {
+  let url: URL;
+  try {
+    url = new URL(callbackUrl);
+  } catch {
+    // WHY: Left as written so the existing redirectUrl validation reports it.
+    return callbackUrl;
+  }
+  if (url.port !== "") {
+    if (Number(url.port) !== callbackPort) {
+      throw new McpError("oauth.callbackUrl port does not match oauth.callbackPort", "<config>", "config");
+    }
+    return callbackUrl;
+  }
+  url.port = String(callbackPort);
+  return url.toString();
+}
+
+/** Resolve Pi 1.x `callbackUrl` and `callbackPort` aliases into a single `redirectUrl` candidate. */
+function resolveCallbackRedirectUrl(callbackUrl: unknown, rawCallbackPort: unknown): unknown {
+  const callbackPort = rawCallbackPort !== undefined ? parseCallbackPort(rawCallbackPort) : undefined;
+  if (typeof callbackUrl === "string") {
+    return callbackPort !== undefined ? combineCallbackAliases(callbackUrl, callbackPort) : callbackUrl;
+  }
+  if (callbackPort !== undefined) {
+    return `http://127.0.0.1:${callbackPort}/callback`;
+  }
+  return callbackUrl;
+}
+
 /**
  * Rewrite Pi 1.x OAuth config aliases (`callbackUrl`, `callbackPort`) onto `redirectUrl` before
  * schema validation.
@@ -27,12 +71,9 @@ export function normalizeAuthConfigAliases(raw: unknown): unknown {
   if (!isPlainObject(raw)) return raw;
   const obj: Record<string, unknown> = { ...raw };
   if (obj.redirectUrl === undefined) {
-    if (typeof obj.callbackUrl === "string") {
-      obj.redirectUrl = obj.callbackUrl;
-    } else if (typeof obj.callbackPort === "number") {
-      obj.redirectUrl = `http://127.0.0.1:${obj.callbackPort}/callback`;
-    } else if (obj.callbackUrl !== undefined) {
-      obj.redirectUrl = obj.callbackUrl;
+    const resolved = resolveCallbackRedirectUrl(obj.callbackUrl, obj.callbackPort);
+    if (resolved !== undefined) {
+      obj.redirectUrl = resolved;
     }
   }
   delete obj.callbackUrl;
@@ -147,28 +188,52 @@ function invalidProjectConfig(projectPath: string, detail: string): McpError {
   return new McpError(`Invalid mcp.json at ${projectPath}:\n  ${detail}`, "<config>", "config");
 }
 
-/** Merge a partial project override onto the raw global entry, keeping the global credentials. */
-function mergeProjectOverride(
+export type ProjectOverrideResolution =
+  | { ok: true; value: Record<string, unknown> }
+  | { ok: false; error: McpError };
+
+/**
+ * Return a config `McpError` when a partial project override sets keys outside
+ * `PROJECT_OVERRIDE_KEYS`, or `undefined` when all keys are allowed.
+ */
+export function validateProjectOverrideKeys(
+  name: string,
+  override: Record<string, unknown>,
+  projectPath: string,
+): McpError | undefined {
+  const unsupported = Object.keys(override).filter(
+    (key) => !(PROJECT_OVERRIDE_KEYS as readonly string[]).includes(key),
+  );
+  if (unsupported.length === 0) return undefined;
+  return invalidProjectConfig(
+    projectPath,
+    `mcpServers.${name}: a project override can only set ${PROJECT_OVERRIDE_KEYS.join(", ")} (found ${unsupported.join(", ")})`,
+  );
+}
+
+/**
+ * Resolve a partial project override onto the raw global entry, returning either the merged
+ * candidate or a config `McpError` without throwing.
+ */
+export function resolveProjectOverride(
   name: string,
   override: Record<string, unknown>,
   globalServers: Record<string, unknown>,
   projectPath: string,
-): Record<string, unknown> {
+): ProjectOverrideResolution {
   const base = Object.hasOwn(globalServers, name) ? globalServers[name] : undefined;
   if (!isPlainObject(base)) {
-    throw invalidProjectConfig(
-      projectPath,
-      `mcpServers.${name}: a project override needs "command" or "url" in this file, or a global server of that name`,
-    );
+    return {
+      ok: false,
+      error: invalidProjectConfig(
+        projectPath,
+        `mcpServers.${name}: a project override needs "command" or "url" in this file, or a global server of that name`,
+      ),
+    };
   }
-  const unsupported = Object.keys(override).filter(
-    (key) => !(PROJECT_OVERRIDE_KEYS as readonly string[]).includes(key),
-  );
-  if (unsupported.length > 0) {
-    throw invalidProjectConfig(
-      projectPath,
-      `mcpServers.${name}: a project override can only set ${PROJECT_OVERRIDE_KEYS.join(", ")} (found ${unsupported.join(", ")})`,
-    );
+  const keyError = validateProjectOverrideKeys(name, override, projectPath);
+  if (keyError) {
+    return { ok: false, error: keyError };
   }
   const merged: Record<string, unknown> = { ...base };
   if (override.lifecycle !== undefined && override.enabled === undefined) {
@@ -179,7 +244,21 @@ function mergeProjectOverride(
       merged[key] = override[key];
     }
   }
-  return merged;
+  return { ok: true, value: merged };
+}
+
+/** Merge a partial project override onto the raw global entry, keeping the global credentials. */
+function mergeProjectOverride(
+  name: string,
+  override: Record<string, unknown>,
+  globalServers: Record<string, unknown>,
+  projectPath: string,
+): Record<string, unknown> {
+  const resolution = resolveProjectOverride(name, override, globalServers, projectPath);
+  if (!resolution.ok) {
+    throw resolution.error;
+  }
+  return resolution.value;
 }
 
 /**
@@ -195,9 +274,15 @@ export function applyProjectOverrides(projectRaw: unknown, globalRaw: unknown, p
     : {};
   const servers: Record<string, unknown> = {};
   for (const [name, value] of Object.entries(projectRaw.mcpServers)) {
-    servers[name] = isProjectOverrideEntry(value)
+    const resolved = isProjectOverrideEntry(value)
       ? mergeProjectOverride(name, value, globalServers, projectPath)
       : value;
+    Object.defineProperty(servers, name, {
+      value: resolved,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
   return { ...projectRaw, mcpServers: servers };
 }
