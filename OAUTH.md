@@ -61,7 +61,7 @@ When both `callbackUrl` and `callbackPort` are set, the port fills in a missing 
 
 Pi's `auth.provider` (`/login` provider token) is not supported: it is rejected when the config loads with a `config` error instead of being silently downgraded to OAuth 2.1, because this extension cannot forward a Pi provider token. Use `auth` (OAuth) or static `headers`.
 
-Static `headers` and `auth` can coexist for non-credential headers (tenant keys, gateway routing), but `Authorization` belongs to OAuth: for a server with `auth` set, an `Authorization` entry in `headers` is ignored — the OAuth access token is sent instead, and the static value is never attached to the OAuth discovery, registration, or token requests. Leaving a static `Authorization` header on an OAuth server is a migration leftover; remove it to keep the config honest. With [`PI_MCP_DEBUG=1`](./README.md#debug-log) the drop is recorded as a `config.static_authorization_ignored` diagnostic when the server's transport is built.
+Static `headers` and `auth` can coexist for non-credential headers (tenant keys, gateway routing), but `Authorization` belongs to OAuth: for a server with `auth` set, an `Authorization` entry in `headers` is ignored — the OAuth access token is sent instead, and the static value is never attached to the OAuth discovery, registration, or token requests. Leaving a static `Authorization` header on an OAuth server is a migration leftover; remove it to keep the config honest. With [`PI_MCP_DEBUG=1`](./docs/COMMANDS-AND-DIAGNOSTICS.md#debug-log) the drop is recorded as a `config.static_authorization_ignored` diagnostic when the server's transport is built.
 
 ### Authenticate a Server
 
@@ -169,7 +169,7 @@ The manual `/mcp:auth` flow accepts only HTTP redirect URLs using `localhost`, `
 3. **Authorization URL Scheme Validation** - Only `https:` (or loopback `http:`) authorization URLs are passed to the system browser opener
 4. **Loopback Only** - The callback server listens only on a local loopback address
 5. **File Permissions** - The auth directory uses `0700` and state files use `0600` where POSIX permissions apply
-6. **Secret Handling** - Authorization codes, tokens, PKCE verifiers, and credentials are never written to logs (and are masked by the [`PI_MCP_DEBUG=1` redactor](./README.md#debug-log))
+6. **Secret Handling** - Authorization codes, tokens, PKCE verifiers, and credentials are never written to logs (and are masked by the [`PI_MCP_DEBUG=1` redactor](./docs/COMMANDS-AND-DIAGNOSTICS.md#debug-log))
 
 ## Troubleshooting
 
