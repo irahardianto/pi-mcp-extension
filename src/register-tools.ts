@@ -63,6 +63,9 @@ function formatMcpAuthError(err: unknown, hasUI: boolean): string | undefined {
       ? "MCP authorization required. Retry with mcp_connect or /mcp:auth."
       : "MCP authorization requires an interactive Pi session.";
   }
+  if (err instanceof McpError && err.code === "auth") {
+    return "MCP authorization failed. Check the OAuth configuration or run /mcp:auth to retry.";
+  }
   return undefined;
 }
 

@@ -21,7 +21,6 @@ import {
   isPeerRotatedTokens,
   mergeSilentStoredClientInfo,
   numberOrUndefined,
-  parseTokenClientRejectionError,
   parseTokenExchangeRejection,
   redirectUrisOrUndefined,
   resolveProviderRedirectUrl,
@@ -461,28 +460,13 @@ describe("McpOAuthProvider state() guards and CSRF retry preservation", () => {
     }
   });
 
-  it("parses only invalid_client and unauthorized_client from token error bodies", () => {
-    assert.equal(
-      parseTokenClientRejectionError(JSON.stringify({ error: "invalid_client", error_description: "bad secret" })),
-      "invalid_client",
-    );
-    assert.equal(
-      parseTokenClientRejectionError(JSON.stringify({ error: "unauthorized_client" })),
-      "unauthorized_client",
-    );
-    assert.equal(parseTokenClientRejectionError(JSON.stringify({ error: "invalid_grant" })), undefined);
-    assert.equal(parseTokenClientRejectionError(JSON.stringify({ error: 401 })), undefined);
-    assert.equal(parseTokenClientRejectionError("not json"), undefined);
-    assert.equal(parseTokenClientRejectionError(""), undefined);
-  });
-
   it("builds actionable McpError('auth') messages for static and DCR client rejections", () => {
-    const staticDefault = buildTokenClientRejectionError("srv", true);
-    assert.ok(staticDefault instanceof McpError);
-    assert.equal(staticDefault.server, "srv");
-    assert.equal(staticDefault.code, "auth");
+    const staticInvalid = buildTokenClientRejectionError("srv", true, "invalid_client");
+    assert.ok(staticInvalid instanceof McpError);
+    assert.equal(staticInvalid.server, "srv");
+    assert.equal(staticInvalid.code, "auth");
     assert.equal(
-      staticDefault.message,
+      staticInvalid.message,
       'OAuth client credentials for "srv" were rejected by the token endpoint (invalid_client). Check auth.clientId and auth.clientSecret in mcp.json.',
     );
 
@@ -490,18 +474,32 @@ describe("McpOAuthProvider state() guards and CSRF retry preservation", () => {
     assert.equal(staticUnauth.code, "auth");
     assert.match(staticUnauth.message, /\(unauthorized_client\)/);
 
-    const dcrDefault = buildTokenClientRejectionError("srv", false);
-    assert.ok(dcrDefault instanceof McpError);
-    assert.equal(dcrDefault.server, "srv");
-    assert.equal(dcrDefault.code, "auth");
+    const staticUnknown = buildTokenClientRejectionError("srv", true);
+    assert.equal(staticUnknown.code, "auth");
     assert.equal(
-      dcrDefault.message,
+      staticUnknown.message,
+      'OAuth client credentials for "srv" were rejected by the token endpoint. Check auth.clientId and auth.clientSecret in mcp.json.',
+    );
+
+    const dcrInvalid = buildTokenClientRejectionError("srv", false, "invalid_client");
+    assert.ok(dcrInvalid instanceof McpError);
+    assert.equal(dcrInvalid.server, "srv");
+    assert.equal(dcrInvalid.code, "auth");
+    assert.equal(
+      dcrInvalid.message,
       'OAuth client registration for "srv" was rejected by the token endpoint (invalid_client) and cleared. Run /mcp:auth srv to register a new client.',
     );
 
     const dcrUnauth = buildTokenClientRejectionError("srv", false, "unauthorized_client");
     assert.equal(dcrUnauth.code, "auth");
     assert.match(dcrUnauth.message, /\(unauthorized_client\)/);
+
+    const dcrUnknown = buildTokenClientRejectionError("srv", false);
+    assert.equal(dcrUnknown.code, "auth");
+    assert.equal(
+      dcrUnknown.message,
+      'OAuth client registration for "srv" was rejected by the token endpoint and cleared. Run /mcp:auth srv to register a new client.',
+    );
   });
 
   it("parses invalid_client, unauthorized_client, and invalid_grant via parseTokenExchangeRejection", () => {
@@ -527,8 +525,10 @@ describe("McpOAuthProvider state() guards and CSRF retry preservation", () => {
       parseTokenExchangeRejection(JSON.stringify({ error: "invalid_grant", error_description: 123 })),
       undefined,
     );
+    assert.equal(parseTokenExchangeRejection(JSON.stringify({ error: 401 })), undefined);
     assert.equal(parseTokenExchangeRejection(JSON.stringify({ error: "server_error" })), undefined);
     assert.equal(parseTokenExchangeRejection("not json"), undefined);
+    assert.equal(parseTokenExchangeRejection(""), undefined);
   });
 
   it("builds sanitized, secret-redacted McpError('auth') messages for invalid_grant rejections", () => {

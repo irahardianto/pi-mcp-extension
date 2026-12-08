@@ -410,34 +410,24 @@ export function parseTokenExchangeRejection(
 }
 
 /**
- * Extract `invalid_client` or `unauthorized_client` from an OAuth 2.1 error
- * response body without exposing arbitrary server-controlled text.
- */
-export function parseTokenClientRejectionError(
-  body: string,
-): TokenClientRejectionErrorCode | undefined {
-  const parsed = parseTokenExchangeRejection(body);
-  return parsed?.kind === "client" ? parsed.errorCode : undefined;
-}
-
-/**
  * Build the actionable `McpError("auth")` surfaced when `/token` rejects client
  * credentials during authorization-code exchange and triggers `invalidateCredentials("all")`.
  */
 export function buildTokenClientRejectionError(
   serverName: string,
   hasStaticClientId: boolean,
-  errorCode: TokenClientRejectionErrorCode = "invalid_client",
+  errorCode?: TokenClientRejectionErrorCode,
 ): McpError {
+  const codeDetail = errorCode ? ` (${errorCode})` : "";
   if (hasStaticClientId) {
     return new McpError(
-      `OAuth client credentials for "${serverName}" were rejected by the token endpoint (${errorCode}). Check auth.clientId and auth.clientSecret in mcp.json.`,
+      `OAuth client credentials for "${serverName}" were rejected by the token endpoint${codeDetail}. Check auth.clientId and auth.clientSecret in mcp.json.`,
       serverName,
       "auth",
     );
   }
   return new McpError(
-    `OAuth client registration for "${serverName}" was rejected by the token endpoint (${errorCode}) and cleared. Run /mcp:auth ${serverName} to register a new client.`,
+    `OAuth client registration for "${serverName}" was rejected by the token endpoint${codeDetail} and cleared. Run /mcp:auth ${serverName} to register a new client.`,
     serverName,
     "auth",
   );

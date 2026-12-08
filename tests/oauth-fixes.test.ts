@@ -5814,7 +5814,7 @@ describe("OAuth Security Fixes", () => {
       }
     });
 
-    it("preserves static headers and falls back cleanly on oversized invalid_client error bodies", async () => {
+    it("preserves static headers and omits unverified error code on oversized unauthorized_client bodies", async () => {
       const { mkdir, writeFile } = await import("node:fs/promises");
       const { loadState } = await import("../src/oauth-state-store.js");
       const dir = await mkdtemp(join(tmpdir(), "pi-mcp-issue-355-oversized-"));
@@ -5823,8 +5823,8 @@ describe("OAuth Security Fixes", () => {
         serverName: "oauthsrv",
         toolName: "protected_ping",
         codeExchangeError: {
-          statusCode: 401,
-          error: "invalid_client",
+          statusCode: 400,
+          error: "unauthorized_client",
           extraFields: { padding: "x".repeat(70 * 1024) },
         },
       });
@@ -5877,11 +5877,76 @@ describe("OAuth Security Fixes", () => {
         assert.strictEqual(errorNotifies.length, 1);
         assert.strictEqual(
           errorNotifies[0]?.message,
-          'pi-mcp: OAuth client registration for "oauthsrv" was rejected by the token endpoint (invalid_client) and cleared. Run /mcp:auth oauthsrv to register a new client.',
+          'pi-mcp: OAuth client registration for "oauthsrv" was rejected by the token endpoint and cleared. Run /mcp:auth oauthsrv to register a new client.',
+        );
+        assert.strictEqual(
+          errorNotifies[0]?.message.includes("invalid_client"),
+          false,
+          "oversized unauthorized_client body must not be mislabeled as invalid_client",
         );
 
         const diskState = await loadState("oauthsrv", authDir, fakeServer.mcpUrl);
         assert.strictEqual(diskState.clientInfo, undefined);
+      } finally {
+        await events.get("session_shutdown")({}, ctx);
+        await fakeServer.close();
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("surfaces an authorization-specific mcp_connect error when /token rejects code exchange", async () => {
+      const { mkdir, writeFile } = await import("node:fs/promises");
+      const dir = await mkdtemp(join(tmpdir(), "pi-mcp-issue-355-connect-"));
+      const authDir = join(dir, "auth");
+      const fakeServer = await startFakeOAuthServer({
+        serverName: "oauthsrv",
+        toolName: "protected_ping",
+        codeExchangeError: {
+          statusCode: 401,
+          error: "invalid_client",
+        },
+      });
+      const mockExt = createMockExtension();
+      const { tools, events } = mockExt;
+      const ctx = createMockContext({ cwd: dir, hasUI: true });
+
+      try {
+        await mkdir(join(dir, ".pi"));
+        await writeFile(
+          join(dir, ".pi", "mcp.json"),
+          JSON.stringify({
+            settings: { maxRetries: 0 },
+            mcpServers: {
+              oauthsrv: {
+                lifecycle: "lazy",
+                transport: "streamable-http",
+                url: fakeServer.mcpUrl,
+                auth: { type: "oauth", clientId: "static-client", clientSecret: "wrong-secret" },
+              },
+            },
+          }),
+        );
+
+        await extension(mockExt.api, {
+          bootstrapCwd: dir,
+          globalConfigPath: join(dir, "missing.json"),
+          authStorageDir: authDir,
+          browserOpen: fakeServer.browserOpen,
+        });
+        await events.get("session_start")({}, ctx);
+
+        await assert.rejects(
+          () => tools.get("mcp_connect").execute("", { name: "oauthsrv" }, undefined, undefined, ctx),
+          (err: unknown) => {
+            assert.ok(err instanceof Error);
+            assert.strictEqual(
+              err.message,
+              "MCP authorization failed. Check the OAuth configuration or run /mcp:auth to retry.",
+            );
+            return true;
+          },
+        );
+        assert.strictEqual(fakeServer.tokenCount, 1);
       } finally {
         await events.get("session_shutdown")({}, ctx);
         await fakeServer.close();
