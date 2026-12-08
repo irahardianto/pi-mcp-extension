@@ -129,7 +129,10 @@ describe("status formatting", () => {
   it("keeps the mcp_status error hint short and actionable", () => {
     assert.equal(formatStatusError(null), undefined);
     assert.match(String(formatStatusError(new AuthRequiredError("srv"))), /Authorization required/);
-    assert.match(String(formatStatusError(new AuthLockError("srv"))), /Another Pi process is authorizing/);
+    assert.equal(
+      formatStatusError(new AuthLockError("srv", "PID 1234")),
+      "Another Pi process is authorizing this server; retry after it finishes",
+    );
     assert.equal(
       formatStatusError(new McpError("boom", "srv", "connection")),
       "Connection connection; use mcp_connect to retry",

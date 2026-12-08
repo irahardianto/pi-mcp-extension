@@ -559,11 +559,13 @@ export class ConnectionCoordinator {
   ): Promise<void> {
     const { serverName, ctx, controller, reset } = params;
     this._ensureActive(controller.signal, serverName);
-    await runAuthorizationWithLockStatus(
-      () => this.deps.authorize(serverName, ctx, controller.signal, reset),
-      (error) => this.deps.manager.recordServerError(serverName, error),
-      controller.signal,
-    );
+    await runAuthorizationWithLockStatus({
+      serverName,
+      authorize: () => this.deps.authorize(serverName, ctx, controller.signal, reset),
+      getLastError: () => this.deps.manager.getServer(serverName)?.lastError,
+      recordError: (error) => this.deps.manager.recordServerError(serverName, error),
+      signal: controller.signal,
+    });
     this._ensureActive(controller.signal, serverName);
     entry.phase = "connection";
     try {

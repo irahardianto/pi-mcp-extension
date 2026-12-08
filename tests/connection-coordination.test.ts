@@ -20,7 +20,12 @@ import { ToolBridge, type PiExtensionAPI } from "../src/tool-bridge.js";
 import { AuthRequiredError, McpOAuthProvider, acquireAuthLock, getAuthStatus, resetAuth } from "../src/oauth-provider.js";
 import { ConnectionCoordinator } from "../src/connection-coordinator.js";
 import { McpError, AuthCancelledError, AuthLockError } from "../src/errors.js";
-import { classifyFailure, formatFailureHint, formatStatusError } from "../src/server-status.js";
+import {
+  collectServerStatus,
+  formatServerDetail,
+  toStatusRow,
+} from "../src/server-status.js";
+import { withExtensionServers } from "../src/server-provenance.js";
 import { setDiagnosticUi } from "../src/debug-log.js";
 import type { McpConfig } from "../src/config.js";
 
@@ -51,29 +56,35 @@ function makeBridgeApi(
   };
 }
 
+function makeLockedOAuthManager(): ServerManager {
+  return new ServerManager({
+    settings: { toolPrefix: "mcp", requestTimeoutMs: 1000, maxRetries: 0 },
+    mcpServers: {
+      locked: {
+        lifecycle: "lazy",
+        transport: "streamable-http",
+        url: "https://example.invalid/mcp",
+        args: [],
+        auth: { type: "oauth" },
+      },
+    },
+  });
+}
+
 describe("authorization lock status (issue #356)", () => {
   for (const reset of [false, true]) {
-    it(`preserves lock contention in status after ${reset ? "reset" : "normal"} auth`, async () => {
-      const manager = new ServerManager({
-        settings: { toolPrefix: "mcp", requestTimeoutMs: 1000, maxRetries: 0 },
-        mcpServers: {
-          locked: {
-            lifecycle: "lazy",
-            transport: "streamable-http",
-            url: "https://example.invalid/mcp",
-            args: [],
-            auth: { type: "oauth" },
-          },
-        },
-      });
+    it(`preserves lock contention in /mcp and mcp_status after ${reset ? "reset" : "normal"} auth`, async () => {
+      const manager = makeLockedOAuthManager();
       const authRequired = new AuthRequiredError("locked");
-      const authLocked = new AuthLockError("locked");
+      const authLocked = new AuthLockError("locked", "PID 4242");
       manager.startServer = async () => {
         manager.getServer("locked")!.lastError = authRequired;
         throw authRequired;
       };
       manager.stopServer = async () => {
-        manager.getServer("locked")!.lastError = null;
+        const server = manager.getServer("locked")!;
+        server.state = "stopped";
+        server.lastError = null;
       };
 
       const coordinator = new ConnectionCoordinator({
@@ -88,12 +99,141 @@ describe("authorization lock status (issue #356)", () => {
       });
       const ctx = createMockContext({ cwd: process.cwd(), hasUI: true });
       await assert.rejects(coordinator.connect("locked", ctx, { reset }), (error: unknown) => error === authLocked);
-      const lastError = manager.getServer("locked")?.lastError;
-      assert.equal(lastError, authLocked, "lock error must remain available for /mcp and mcp_status");
-      assert.match(formatStatusError(lastError) ?? "", /Another Pi process is authorizing/);
-      assert.match(formatFailureHint(classifyFailure(lastError ?? null), "locked") ?? "", /another Pi process/);
+
+      const server = manager.getServer("locked")!;
+      assert.equal(server.lastError, authLocked, "lock error must remain available for /mcp and mcp_status");
+
+      const provenance = withExtensionServers(
+        {
+          origins: { locked: "global" },
+          projectConfigPath: "/work/.pi/mcp.json",
+          projectConfigIncluded: true,
+        },
+        [],
+      );
+      const snapshot = await collectServerStatus({
+        server,
+        tools: { discovered: 0, active: 0, expected: 0 },
+        source: "global",
+        recentOutput: "(no stderr output from locked)",
+        readAuthStatus: async () => null,
+      });
+      const detail = formatServerDetail(snapshot, provenance);
+      assert.match(detail, /^Last error: Another Pi process \(PID 4242\) is authorizing locked\./m);
+      assert.match(detail, /^Hint: another Pi process is authorizing locked; retry once it finishes$/m);
+      assert.doesNotMatch(detail, /run \/mcp:auth locked/);
+
+      const row = toStatusRow(snapshot);
+      assert.equal(row.error, "Another Pi process is authorizing this server; retry after it finishes");
     });
   }
+
+  it("does not write a stale AuthLockError after the connect attempt is cancelled", async () => {
+    const manager = makeLockedOAuthManager();
+    const authRequired = new AuthRequiredError("locked");
+    const authLocked = new AuthLockError("locked", "PID 4242");
+    const authEntered = gate();
+    let rejectAuthorize!: (err: Error) => void;
+    const authDeferred = new Promise<void>((_resolve, reject) => {
+      rejectAuthorize = reject;
+    });
+    manager.startServer = async () => {
+      manager.getServer("locked")!.lastError = authRequired;
+      throw authRequired;
+    };
+
+    const coordinator = new ConnectionCoordinator({
+      manager,
+      bridge: { deactivateServer: () => {} } as unknown as ToolBridge,
+      getConfig: () => ({
+        settings: { toolPrefix: "mcp", requestTimeoutMs: 1000, maxRetries: 0 },
+        mcpServers: {},
+      }),
+      authorize: async () => {
+        authEntered.release();
+        await authDeferred;
+      },
+      stopCallbackServer: async () => {},
+    });
+
+    const ctx = createMockContext({ cwd: process.cwd(), hasUI: true });
+    const connectPromise = coordinator.connect("locked", ctx);
+    await authEntered.promise;
+
+    // Simulate `/mcp:stop` cancelling the attempt and clearing lastError before authorize() settles.
+    coordinator.cancelServer("locked");
+    manager.getServer("locked")!.lastError = null;
+    rejectAuthorize(authLocked);
+
+    await assert.rejects(connectPromise, AuthCancelledError);
+    assert.equal(manager.getServer("locked")?.lastError, null);
+  });
+
+  it("keeps non-lock auth errors untouched and clears a stale AuthLockError on uncontended step-up retries", async () => {
+    const manager = makeLockedOAuthManager();
+    const server = manager.getServer("locked")!;
+    const authRequired = new AuthRequiredError("locked");
+    const authLocked = new AuthLockError("locked", "PID 4242");
+    let authFailure: Error = new McpError("token exchange failed", "locked", "auth");
+
+    manager.startServer = async () => {
+      server.lastError = authRequired;
+      throw authRequired;
+    };
+
+    const coordinator = new ConnectionCoordinator({
+      manager,
+      bridge: { deactivateServer: () => {} } as unknown as ToolBridge,
+      getConfig: () => ({
+        settings: { toolPrefix: "mcp", requestTimeoutMs: 1000, maxRetries: 0 },
+        mcpServers: {},
+      }),
+      authorize: async () => { throw authFailure; },
+      stopCallbackServer: async () => {},
+    });
+    const ctx = createMockContext({ cwd: process.cwd(), hasUI: true });
+
+    // Normal auth failing with a non-lock error preserves the existing AuthRequiredError.
+    await assert.rejects(coordinator.connect("locked", ctx), (err: unknown) => err === authFailure);
+    assert.equal(server.lastError, authRequired);
+
+    // Pending 403 insufficient_scope skips startServer() on retries: lock contention sets AuthLockError,
+    // and a later uncontended dialog cancellation clears the stale lock error back to AuthRequiredError.
+    server.pendingAuthChallenge = {
+      serverUrl: "https://example.invalid/mcp",
+      error: "insufficient_scope",
+      scope: "write",
+    };
+    authFailure = authLocked;
+    await assert.rejects(coordinator.connect("locked", ctx), (err: unknown) => err === authLocked);
+    assert.equal(server.lastError, authLocked);
+
+    authFailure = new AuthCancelledError("locked");
+    await assert.rejects(coordinator.connect("locked", ctx), AuthCancelledError);
+    assert.ok(server.lastError instanceof AuthRequiredError);
+    assert.equal(server.lastError instanceof AuthLockError, false);
+  });
+
+  it("ServerManager.recordServerError only updates stopped servers", () => {
+    const manager = makeLockedOAuthManager();
+    const server = manager.getServer("locked")!;
+    const authLocked = new AuthLockError("locked");
+
+    manager.recordServerError("missing", authLocked);
+    assert.equal(server.lastError, null);
+
+    server.state = "starting";
+    manager.recordServerError("locked", authLocked);
+    assert.equal(server.lastError, null);
+
+    server.state = "ready";
+    manager.recordServerError("locked", authLocked);
+    assert.equal(server.lastError, null);
+
+    server.state = "stopped";
+    manager.recordServerError("locked", authLocked);
+    assert.equal(server.lastError, authLocked);
+  });
 });
 
 describe("coordinated connections", () => {

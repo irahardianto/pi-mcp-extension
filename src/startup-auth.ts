@@ -3,30 +3,44 @@
  *
  * Owns startup auth dialog options (startupAuthNowOption, startupAuthLaterOption),
  * abort-aware auth-queue turn waiting (waitForQueueTurn), abort-aware startup
- * authorization prompt selection (promptStartupAuth), and user-facing error formatting
+ * authorization prompt selection (promptStartupAuth), interactive lock-contention
+ * status tracking (runAuthorizationWithLockStatus), and user-facing error formatting
  * (formatErrorMessage).
  */
 
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { McpError, AuthCancelledError, AuthLockError } from "./errors.js";
+import { McpError, AuthCancelledError, AuthLockError, AuthRequiredError } from "./errors.js";
 import { redactSecrets } from "./secret-redaction.js";
 import { sanitizeTerminalText } from "./terminal-text.js";
 
+export interface RunAuthorizationWithLockStatusParams {
+  serverName: string;
+  authorize: () => Promise<void>;
+  getLastError: () => Error | null | undefined;
+  recordError: (error: Error) => void;
+  signal: AbortSignal;
+}
+
 /**
- * Record a competing Pi process's authorization lock for status reporting.
- * Authentication itself runs outside ServerManager, and cancelled attempts
- * must not overwrite the state of a superseding connection.
+ * Run interactive authorization while keeping `server.lastError` accurate for
+ * `/mcp <name>` and `mcp_status`: record competing-process `AuthLockError`
+ * failures, replace a stale `AuthLockError` with `AuthRequiredError` when a
+ * subsequent uncontended retry fails for a non-lock reason (such as a pending
+ * `403 insufficient_scope` step-up), and never overwrite state after cancellation.
  */
 export async function runAuthorizationWithLockStatus(
-  authorize: () => Promise<void>,
-  recordLockError: (error: AuthLockError) => void,
-  signal: AbortSignal,
+  params: RunAuthorizationWithLockStatusParams,
 ): Promise<void> {
+  const { serverName, authorize, getLastError, recordError, signal } = params;
   try {
     await authorize();
   } catch (err) {
-    if (err instanceof AuthLockError && !signal.aborted) {
-      recordLockError(err);
+    if (!signal.aborted) {
+      if (err instanceof AuthLockError) {
+        recordError(err);
+      } else if (getLastError() instanceof AuthLockError) {
+        recordError(new AuthRequiredError(serverName));
+      }
     }
     throw err;
   }
