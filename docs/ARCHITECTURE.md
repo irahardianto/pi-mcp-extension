@@ -607,4 +607,5 @@ Behavior:
 - [AGENTS.md Repository map](../AGENTS.md#repository-map) — which module owns what.
 - [CONTRIBUTING.md](../CONTRIBUTING.md) — setup, workflow, and the pre-merge smoke-test checklist.
 - [OAUTH.md](../OAUTH.md) — the user-facing OAuth flow and troubleshooting.
-- [README.md](../README.md) — configuration, commands, and MCP spec compliance.
+- [README.md](../README.md) — overview, `builtin:mcp` comparison, quick start, and documentation index.
+- [CONFIGURATION.md](./CONFIGURATION.md) · [TOOL-EXPOSURE.md](./TOOL-EXPOSURE.md) · [COMMANDS-AND-DIAGNOSTICS.md](./COMMANDS-AND-DIAGNOSTICS.md) · [MCP-COMPLIANCE.md](./MCP-COMPLIANCE.md) — detailed user guides and spec compliance.
