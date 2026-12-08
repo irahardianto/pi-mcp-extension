@@ -6,6 +6,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.16.10] - 2026-12-08
+
 ### Fixed
 - When another Pi process holds an OAuth authorization lock, preserve and report the competing-lock error in both `/mcp <name>` and `mcp_status`, including after `/mcp:auth --reset`, rather than misleadingly advising reauthorization or omitting the failure (#356).
 
