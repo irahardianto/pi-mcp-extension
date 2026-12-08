@@ -6,6 +6,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- Ship `CHANGELOG.md` in the published npm tarball so Pi 1.8+ automatically displays `pi-mcp-extension` release notes under **Extension Updates** after `pi update` (#399).
+
 ## [1.16.10] - 2026-12-08
 
 ### Fixed
