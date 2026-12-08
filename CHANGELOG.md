@@ -6,6 +6,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.16.9] - 2026-12-08
+
 ### Fixed
 - Stop tool and resource discovery when a server repeats a pagination cursor, warn when the 100-page limit is reached, and refetch truncated resource catalogs instead of caching them (#350).
 
