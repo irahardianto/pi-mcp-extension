@@ -319,18 +319,30 @@ export class ToolBridge {
     const { isCurrent, options } = normalizeRefreshArgs(isCurrentOrOptions, maybeOptions);
     const effectiveTimeoutMs = this._recordServerTimeout(serverName, options?.requestTimeoutMs);
     const gen = this._bumpRefreshGeneration(serverName);
+    const isSuperseded = (): boolean => this.refreshGenerations.get(serverName) !== gen || !isCurrent();
 
-    const tools = await discoverServerTools({
-      client,
-      serverName,
-      requestTimeoutMs: effectiveTimeoutMs,
-      signal: options?.signal,
-      onAuthError: (srv, err) => this.onAuthError?.(srv, err),
-    });
+    let tools: Awaited<ReturnType<typeof discoverServerTools>>;
+    try {
+      tools = await discoverServerTools({
+        client,
+        serverName,
+        requestTimeoutMs: effectiveTimeoutMs,
+        signal: options?.signal,
+        // WHY: a refresh that a newer refreshTools(), deactivateServer(), or removeServerTools()
+        // already superseded must not start the auth-error path either (#345).
+        onAuthError: (srv, err) => (isSuperseded() ? undefined : this.onAuthError?.(srv, err)),
+      });
+    } catch (err) {
+      // WHY: A failure from a refresh that a newer refreshTools(), deactivateServer(), or
+      // removeServerTools() already superseded must not reach the user as a refresh error;
+      // the newer state is authoritative.
+      if (isSuperseded()) return;
+      throw err;
+    }
 
     // WHY: Discard stale tools/list responses if a newer refreshTools(),
     // deactivateServer(), or removeServerTools() occurred while listAllTools() was in flight.
-    if (this.refreshGenerations.get(serverName) !== gen || !isCurrent()) return;
+    if (isSuperseded()) return;
     this._reconcileTools(serverName, tools, client, options);
   }
 
