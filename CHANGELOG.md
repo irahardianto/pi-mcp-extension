@@ -6,6 +6,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- Surface actionable OAuth error messages when the token endpoint rejects client credentials (`invalid_client` or `unauthorized_client`) or the authorization grant (`invalid_grant`) during authorization-code exchange (#355). Previously, `@modelcontextprotocol/sdk`'s `auth()` caught the error, called `invalidateCredentials("all")` / `invalidateCredentials("tokens")`, and immediately retried `authInternal()` with `authorizationCode` still set—producing cryptic `"Existing OAuth client information is required when exchanging an authorization code"` (DCR) or double-prefixed `pi-mcp: [pi-mcp] No PKCE code verifier found` (static `clientId`) errors while re-fetching and re-saving discovery state, or replaying a rejected authorization code to `/token` on `invalid_grant`. `completeRedirectAuthFlow` now stops that futile retry immediately after credential cleanup completes and throws a clear `McpError("auth")` tailored to static vs. DCR configs (and single-attempt `invalid_grant` errors with sanitized descriptions), `mcp_connect` surfaces an authorization-specific failure message for `McpError("auth")`, and `McpOAuthProvider.codeVerifier()` no longer embeds a redundant `[pi-mcp] ` prefix.
+
 ## [1.16.10] - 2026-12-08
 
 ### Fixed
