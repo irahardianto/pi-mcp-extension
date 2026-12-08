@@ -130,6 +130,10 @@ describe("status formatting", () => {
     assert.equal(formatStatusError(null), undefined);
     assert.match(String(formatStatusError(new AuthRequiredError("srv"))), /Authorization required/);
     assert.equal(
+      formatStatusError(new AuthLockError("srv", "PID 1234")),
+      "Another Pi process is authorizing this server; retry after it finishes",
+    );
+    assert.equal(
       formatStatusError(new McpError("boom", "srv", "connection")),
       "Connection connection; use mcp_connect to retry",
     );
