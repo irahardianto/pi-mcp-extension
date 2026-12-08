@@ -26,12 +26,12 @@ Pi 1.x ships a built-in MCP extension (`builtin:mcp`). `pi-mcp-extension` is a d
 | **Prompt-cache-safe tool order** | Deterministic ordering across active tools, `/tree`, and outgoing provider payloads (Anthropic, OpenAI, **Bedrock, Vertex, `pi-messages`**) | Default declaration order (no provider-payload reordering) |
 | **Reconnect & health checks** | Fixed-delay backoff (`1s → 30s`, configurable `maxRetries`), automatic `onclose` recovery, and **opt-in periodic pings** (`healthCheckIntervalMs`) | 2 transient HTTP retries (`250ms`, `1s`), reconnects on next call; no periodic pings |
 | **Tool exposure** | Full Pi 1.3.0 `exposure` / `toolExposure` (`direct`, `deferred`, `codemode`, `hidden`), defaulting to **`direct`** | Same exposure modes, defaulting to `codemode` |
-| **Config format & safety** | **JSONC comments** (`//`, `/* */`), WYSIWYG `env`/`headers` (no hidden `!cmd` execution), per-server error isolation | Strict JSON (no comments), supports `${VAR}` / `!cmd` interpolation |
-| **OAuth 2.1 UX & isolation** | Sequential **startup prompts** (`Authorize now` / `Not now`), headless/SSH redirect paste, per-server `0600` origin- & issuer-bound files + cross-process lock | Marks `needs-auth` until `/mcp` or `pi mcp login`, shared `mcp-auth.json`, plus CIMD & `/login` `auth.provider` |
-| **Diagnostics & redaction** | `/mcp <name>` provenance + stderr buffer + failure hints, opt-in **`PI_MCP_DEBUG=1` redacted JSONL log**, sanitized & redacted `notifications/progress` | `/mcp` manager UI + `mcp.log` for server log notifications |
+| **Config format & safety** | **JSONC comments** (`//`, `/* */`), WYSIWYG `env`/`headers` (no hidden `!cmd` shell execution) | Strict JSON (no comments), supports `${VAR}` / `!cmd` interpolation |
+| **OAuth 2.1 UX & isolation** | Sequential **startup prompts** (`Authorize now` / `Not now`), per-server `0600` origin- & issuer-bound files + **cross-process interactive auth lock** | Marks `needs-auth` until `/mcp` or `pi mcp login`, shared `mcp-auth.json` + refresh lock, plus CIMD & `/login` `auth.provider` |
+| **Diagnostics & redaction** | `/mcp <name>` provenance + stderr buffer + failure hints, opt-in **`PI_MCP_DEBUG=1` redacted JSONL log**, **sanitized & redacted** `notifications/progress` | `/mcp` manager UI (with failed-connect stderr tail), unredacted `notifications/progress`, `mcp.log` for server log notifications |
 | **Collision & process hardening** | Deterministic SHA-256 naming for colliding server stems (`my-srv` vs `my_srv`) and `_` boundaries; process-tree cleanup + unhandled `SIGINT` guard | Rejects peer servers with colliding stems; detached process-group kill |
 
-> **When `builtin:mcp` may be enough:** If you want zero extra packages, rely on `pi mcp add/list` shell subcommands, need `${VAR}` / `!cmd` interpolation or `/login` `auth.provider`, or connect to stateless MCP `2026-07-28` servers today, Pi's built-in MCP is a great fit.
+> **When `builtin:mcp` may be enough:** If you want zero extra packages, rely on `pi mcp add/list` shell subcommands, or need `${VAR}` / `!cmd` interpolation or `/login` `auth.provider`, Pi's built-in MCP is a great fit.
 
 ---
 
