@@ -252,6 +252,48 @@ it("does not let a slow truncated catalog fetch overwrite a complete cached cata
   }
 });
 
+it("rejects with AuthCancelledError instead of reporting pagination limit when aborted during or after the 100th page", async () => {
+  for (const mode of ["sync-during-fetch", "after-page-resolve"] as const) {
+    const controller = new AbortController();
+    const notices: string[] = [];
+    let onLimitCalls = 0;
+    let pages = 0;
+    setDiagnosticUi({ notify: (message, level) => notices.push(`${level}: ${message}`) }, true);
+    try {
+      await assert.rejects(
+        collectPages(
+          "srv",
+          "resources/list",
+          controller.signal,
+          () => {
+            pages++;
+            if (pages === 100 && mode === "sync-during-fetch") {
+              controller.abort();
+            }
+            const page = {
+              items: [{ uri: `mock://p/${pages}`, name: `p${pages}` }],
+              get nextCursor(): string {
+                if (pages === 100 && mode === "after-page-resolve") {
+                  controller.abort();
+                }
+                return `cursor-${pages}`;
+              },
+            };
+            return Promise.resolve(page);
+          },
+          { onLimit: () => { onLimitCalls++; } },
+        ),
+        (err: unknown) => err instanceof AuthCancelledError && err.message.includes("srv"),
+      );
+      assert.equal(pages, 100);
+      assert.equal(onLimitCalls, 0);
+      assert.deepEqual(notices, []);
+    } finally {
+      setDiagnosticUi(null, false);
+    }
+  }
+});
+
 it("keeps resource cursor history local to each call, method, and server", async () => {
   const { client } = pagedClient(
     [{ resources: [], nextCursor: "1" }, { resources: [{ uri: "mock://a", name: "a" }], nextCursor: "" }],

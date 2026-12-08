@@ -103,6 +103,7 @@ async function raceWithAbort<T>(
   callPromise.catch(() => {
     // WHY: Suppress unhandled rejection if in-flight request rejects after abort wins the race.
   });
+  if (signal.aborted) throw new AuthCancelledError(serverName);
   let onAbort!: () => void;
   const abortPromise = new Promise<never>((_resolve, reject) => {
     onAbort = () => reject(new AuthCancelledError(serverName));
@@ -170,6 +171,7 @@ async function collectCursorPages<T>(params: CollectCursorPagesParams<T>): Promi
     }
     seenCursors.add(cursor);
   }
+  if (signal?.aborted) throw new AuthCancelledError(serverName);
   reportPaginationLimit(serverName, method);
   onLimit?.();
   return items;
