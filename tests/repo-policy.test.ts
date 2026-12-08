@@ -10,6 +10,7 @@
  */
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -987,6 +988,7 @@ describe("coverage and Qlty maintainability policy", () => {
       pi?: {
         image?: string;
         extensions?: string[];
+        changelogPath?: string;
       };
     };
     assert.ok(
@@ -999,8 +1001,13 @@ describe("coverage and Qlty maintainability policy", () => {
     );
     assert.deepEqual(
       pkg.files,
-      ["src/", "README.md", "LICENSE"],
-      "package.json files must only ship src/, README.md, and LICENSE",
+      ["src/", "README.md", "CHANGELOG.md", "LICENSE"],
+      "package.json files must only ship src/, README.md, CHANGELOG.md, and LICENSE",
+    );
+    assert.equal(
+      pkg.pi?.changelogPath,
+      undefined,
+      "package.json pi.changelogPath should stay unset so Pi 1.8+ reads the root CHANGELOG.md by default",
     );
     assert.deepEqual(
       pkg.pi?.extensions,
@@ -1020,6 +1027,212 @@ describe("coverage and Qlty maintainability policy", () => {
     assert.ok(
       !pkg.files.some((entry) => relativeAssetPath === entry || relativeAssetPath.startsWith(entry)),
       `pi.image target ${relativeAssetPath} must stay outside package.json files (${pkg.files.join(", ")})`,
+    );
+  });
+});
+
+const CHANGELOG_RELEASE_HEADING_RE =
+  /^## \[(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\] - (\d{4})-(\d{2})-(\d{2})$/;
+
+function compareSemver(a: readonly [number, number, number], b: readonly [number, number, number]): number {
+  if (a[0] !== b[0]) return a[0] - b[0];
+  if (a[1] !== b[1]) return a[1] - b[1];
+  return a[2] - b[2];
+}
+
+function isValidCalendarDate(year: number, month: number, day: number): boolean {
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
+function validateChangelogFormat(changelog: string, packageVersion: string): void {
+  assert.ok(!changelog.startsWith("\uFEFF"), "CHANGELOG.md must not start with a UTF-8 BOM");
+
+  const unreleasedMarker = "## [Unreleased]";
+  const firstMarkerIndex = changelog.indexOf(unreleasedMarker);
+  assert.notEqual(
+    firstMarkerIndex,
+    -1,
+    "CHANGELOG.md must contain a '## [Unreleased]' heading for scripts/release.ts",
+  );
+  assert.equal(
+    changelog.lastIndexOf(unreleasedMarker),
+    firstMarkerIndex,
+    "CHANGELOG.md must contain '## [Unreleased]' only once so scripts/release.ts stamps the right section",
+  );
+  assert.ok(
+    firstMarkerIndex === 0 || changelog[firstMarkerIndex - 1] === "\n",
+    "CHANGELOG.md '## [Unreleased]' marker must start at column 0 of its own line for scripts/release.ts",
+  );
+
+  // WHY: match any `##` heading (even without an ASCII space, e.g. `##[1.2.3]` or `##\t[1.2.3]`)
+  // because Pi's parseChangelog checks `line.startsWith("## ")` and would silently ignore malformed ones.
+  const headings = changelog.split(/\r?\n/).filter((line) => /^##(?!#)/.test(line));
+  assert.ok(headings.length >= 2, "CHANGELOG.md must have ## [Unreleased] and at least one released version");
+  assert.equal(
+    headings[0],
+    unreleasedMarker,
+    "CHANGELOG.md must start its level-2 headings with ## [Unreleased] for scripts/release.ts",
+  );
+
+  const releaseHeadings = headings.slice(1);
+  const parsedVersions: Array<{ version: string; tuple: readonly [number, number, number] }> = [];
+  for (const heading of releaseHeadings) {
+    const match = CHANGELOG_RELEASE_HEADING_RE.exec(heading);
+    assert.ok(
+      match !== null,
+      `CHANGELOG.md heading ${JSON.stringify(heading)} must match '## [X.Y.Z] - YYYY-MM-DD' (strict SemVer, no leading zeros) for Pi 1.8+ Extension Updates`,
+    );
+    const major = Number(match[1]);
+    const minor = Number(match[2]);
+    const patch = Number(match[3]);
+    const year = Number(match[4]);
+    const month = Number(match[5]);
+    const day = Number(match[6]);
+    assert.ok(
+      isValidCalendarDate(year, month, day),
+      `CHANGELOG.md heading ${JSON.stringify(heading)} must use a valid calendar date`,
+    );
+    parsedVersions.push({
+      version: `${String(major)}.${String(minor)}.${String(patch)}`,
+      tuple: [major, minor, patch],
+    });
+  }
+
+  for (let index = 1; index < parsedVersions.length; index += 1) {
+    const newer = parsedVersions[index - 1];
+    const older = parsedVersions[index];
+    assert.ok(newer !== undefined && older !== undefined);
+    assert.ok(
+      compareSemver(newer.tuple, older.tuple) > 0,
+      `CHANGELOG.md versions must be unique and strictly descending (${newer.version} must be greater than ${older.version})`,
+    );
+  }
+
+  assert.equal(
+    parsedVersions[0]?.version,
+    packageVersion,
+    `CHANGELOG.md latest release heading (${parsedVersions[0]?.version ?? "none"}) must match package.json version (${packageVersion})`,
+  );
+}
+
+function listPackedTarballFiles(): string[] {
+  // WHY: invoking npm-cli.js directly via process.execPath avoids shell: true
+  // and Windows Node 22+ EINVAL when spawning npm.cmd without a shell.
+  const npmExecPath = process.env["npm_execpath"];
+  const winNpmCli = path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
+  const npmCli =
+    typeof npmExecPath === "string" && /\.[cm]?js$/i.test(npmExecPath) && existsSync(npmExecPath)
+      ? npmExecPath
+      : process.platform === "win32" && existsSync(winNpmCli)
+        ? winNpmCli
+        : undefined;
+
+  const childEnv: NodeJS.ProcessEnv = { ...process.env };
+  delete childEnv["NODE_V8_COVERAGE"];
+
+  const stdout =
+    npmCli !== undefined
+      ? execFileSync(process.execPath, [npmCli, "pack", "--dry-run", "--json"], {
+          cwd: repoRoot,
+          encoding: "utf8",
+          env: childEnv,
+          stdio: ["ignore", "pipe", "pipe"],
+        })
+      : execFileSync("npm", ["pack", "--dry-run", "--json"], {
+          cwd: repoRoot,
+          encoding: "utf8",
+          env: childEnv,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+
+  const parsed: unknown = JSON.parse(stdout);
+  assert.ok(Array.isArray(parsed) && parsed.length === 1, "npm pack --dry-run --json must return one package entry");
+  const entry = parsed[0];
+  assert.ok(isRecord(entry) && Array.isArray(entry["files"]), "npm pack entry must include a files array");
+  return entry["files"].map((file) => {
+    assert.ok(isRecord(file) && typeof file["path"] === "string", "each packed file entry must have a string path");
+    return file["path"];
+  });
+}
+
+describe("packaged changelog policy", () => {
+  const TARBALL_LIST_RE = /npm pack --dry-run[^\n]*src\/, README\.md, CHANGELOG\.md, LICENSE, package\.json/;
+
+  it("ships CHANGELOG.md at the package root with no extraneous files and keeps tarball docs in sync", () => {
+    const pkg = JSON.parse(readRepoFile("package.json")) as { files?: string[] };
+    assert.ok(existsSync(path.join(repoRoot, "CHANGELOG.md")), "CHANGELOG.md must exist at the repository root");
+    assert.ok(
+      Array.isArray(pkg.files) && pkg.files.includes("CHANGELOG.md"),
+      "package.json files must include CHANGELOG.md",
+    );
+
+    const packedFiles = listPackedTarballFiles();
+    const expectedRootFiles = new Set(["CHANGELOG.md", "LICENSE", "README.md", "package.json"]);
+    for (const rootFile of expectedRootFiles) {
+      assert.ok(
+        packedFiles.includes(rootFile),
+        `npm pack --dry-run tarball must include ${rootFile} at the package root`,
+      );
+    }
+    assert.ok(packedFiles.includes("src/index.ts"), "npm pack --dry-run tarball must include src/index.ts");
+    for (const filePath of packedFiles) {
+      if (expectedRootFiles.has(filePath)) continue;
+      assert.match(
+        filePath,
+        /^src\/.+\.ts$/,
+        `unexpected non-source file ${JSON.stringify(filePath)} in npm pack tarball`,
+      );
+      assert.doesNotMatch(
+        filePath,
+        /\.test\.ts$/,
+        `test file ${JSON.stringify(filePath)} must not ship in npm pack tarball`,
+      );
+    }
+
+    assert.match(
+      readRepoFile("AGENTS.md"),
+      TARBALL_LIST_RE,
+      "AGENTS.md npm pack --dry-run note must match package.json files (src/, README.md, CHANGELOG.md, LICENSE, package.json)",
+    );
+    assert.match(
+      readRepoFile("README.md"),
+      TARBALL_LIST_RE,
+      "README.md npm pack --dry-run note must match package.json files (src/, README.md, CHANGELOG.md, LICENSE, package.json)",
+    );
+  });
+
+  it("keeps CHANGELOG.md compatible with Pi 1.8+ Extension Updates and the release workflow", () => {
+    const pkg = JSON.parse(readRepoFile("package.json")) as { version?: string };
+    assert.ok(typeof pkg.version === "string" && pkg.version.length > 0, "package.json must declare version");
+    validateChangelogFormat(readRepoFile("CHANGELOG.md"), pkg.version);
+  });
+
+  it("rejects malformed headings, leading-zero versions, bad dates, and misplaced Unreleased markers", () => {
+    assert.throws(
+      () => validateChangelogFormat("## [Unreleased]\n\n## [01.2.3] - 2026-12-29\n", "1.2.3"),
+      /strict SemVer, no leading zeros/,
+    );
+    assert.throws(
+      () => validateChangelogFormat("## [Unreleased]\n\n##[1.2.3] - 2026-12-29\n\n## [1.2.2] - 2026-12-28\n", "1.2.2"),
+      /must match '## \[X\.Y\.Z\] - YYYY-MM-DD'/,
+    );
+    assert.throws(
+      () => validateChangelogFormat("## [Unreleased]\n\n## [1.2.3] - 2026-02-30\n", "1.2.3"),
+      /valid calendar date/,
+    );
+    assert.throws(
+      () => validateChangelogFormat("## [Unreleased]\n\n## [1.2.2] - 2026-12-28\n\n## [1.2.3] - 2026-12-29\n", "1.2.2"),
+      /strictly descending/,
+    );
+    assert.throws(
+      () => validateChangelogFormat("Intro mentions ## [Unreleased]\n\n## [Unreleased]\n\n## [1.2.3] - 2026-12-29\n", "1.2.3"),
+      /only once/,
+    );
+    assert.throws(
+      () => validateChangelogFormat("\uFEFF## [Unreleased]\n\n## [1.2.3] - 2026-12-29\n", "1.2.3"),
+      /UTF-8 BOM/,
     );
   });
 });
