@@ -14,7 +14,8 @@
 
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { callbackServerConfigFromRedirectUrl } from "./callback-url.js";
 import {
@@ -446,12 +447,46 @@ function mergeConfigs(
  */
 export function agentDir(env: NodeJS.ProcessEnv = process.env): string {
   const fromEnv = env.PI_CODING_AGENT_DIR;
-  if (fromEnv && fromEnv.length > 0) {
-    if (fromEnv === "~") return homedir();
-    if (fromEnv.startsWith("~/")) return join(homedir(), fromEnv.slice(2));
-    return fromEnv;
-  }
+  if (fromEnv && fromEnv.length > 0) return resolveAgentEnvDir(fromEnv);
   return join(homedir(), ".pi", "agent");
+}
+
+/**
+ * Resolves a raw `PI_CODING_AGENT_DIR` value the way Pi's getAgentDir() does: `~` and `~/`
+ * expand to the home directory on every platform; on `win32` also `~\`, and Git Bash / MSYS /
+ * Cygwin / WSL drive paths (`/c/...`, `/mnt/c/...`, `/cygdrive/c/...`) become `C:\...`; every
+ * platform converts `file://` URLs with fileURLToPath. The platform is injectable so Linux CI
+ * can exercise the `win32` branch.
+ */
+export function resolveAgentEnvDir(envDir: string, platform: NodeJS.Platform = process.platform): string {
+  if (envDir === "~") return homedir();
+  if (envDir.startsWith("~/")) return join(homedir(), envDir.slice(2));
+  if (platform === "win32") return resolveWin32AgentDir(envDir);
+  return fileUrlToPath(envDir);
+}
+
+const WIN32_SHELL_DRIVE_PATH = /^\/(?:mnt\/|cygdrive\/)?([a-zA-Z])(?:\/(.*))?$/;
+
+function resolveWin32AgentDir(envDir: string): string {
+  if (envDir.startsWith("~\\")) return win32.join(homedir(), envDir.slice(2));
+  const drive = WIN32_SHELL_DRIVE_PATH.exec(envDir);
+  if (drive === null) return fileUrlToPath(envDir);
+  const [, letter = "", rest = ""] = drive;
+  return win32.normalize(`${letter.toUpperCase()}:/${rest}`);
+}
+
+/**
+ * Pi's getAgentDir() converts `file://` URLs with fileURLToPath. A malformed URL is kept
+ * verbatim so bootstrap never throws on a bad environment value.
+ */
+function fileUrlToPath(value: string): string {
+  if (!value.startsWith("file://")) return value;
+  try {
+    return fileURLToPath(value);
+  } catch {
+    // WHY: malformed file:// values must not crash extension bootstrap; keep the raw string as Pi does.
+    return value;
+  }
 }
 
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();

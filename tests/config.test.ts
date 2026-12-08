@@ -8,7 +8,8 @@ import assert from "node:assert/strict";
 import { tmpdir } from "node:os";
 import { mkdir, writeFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, win32 } from "node:path";
+import * as configModule from "../src/config.js";
 import {
   agentDir,
   loadConfig as loadConfigFile,
@@ -361,6 +362,54 @@ describe("agentDir", () => {
   it("follows PI_CODING_AGENT_DIR, with tilde expansion", () => {
     assert.equal(agentDir({ PI_CODING_AGENT_DIR: "/opt/pi-agent" }), "/opt/pi-agent");
     assert.equal(agentDir({ PI_CODING_AGENT_DIR: "~/.pi-other/agent" }), join(homedir(), ".pi-other", "agent"));
+  });
+
+  it("converts file:// URLs to filesystem paths like Pi's getAgentDir()", () => {
+    assert.equal(agentDir({ PI_CODING_AGENT_DIR: "file:///opt/pi-agent" }), "/opt/pi-agent");
+    assert.equal(agentDir({ PI_CODING_AGENT_DIR: "file://localhost/opt/pi-agent" }), "/opt/pi-agent");
+  });
+
+  it("falls back to the raw value for a malformed file:// URL", () => {
+    assert.equal(agentDir({ PI_CODING_AGENT_DIR: "file://[bad" }), "file://[bad");
+  });
+});
+
+describe("agentDir resolveAgentEnvDir platform handling", () => {
+  // Namespace import + call-time lookup: the helper is new, so the file still loads without it.
+  const resolve = (value: string, platform: NodeJS.Platform) =>
+    configModule.resolveAgentEnvDir(value, platform);
+
+  it("expands ~ and ~/ on every platform", () => {
+    assert.equal(resolve("~", "linux"), homedir());
+    assert.equal(resolve("~/sub", "linux"), join(homedir(), "sub"));
+    assert.equal(resolve("~/sub", "win32"), join(homedir(), "sub"));
+  });
+
+  it("expands Windows ~\\ paths on win32 only", () => {
+    assert.equal(resolve("~\\sub", "win32"), win32.join(homedir(), "sub"));
+    assert.equal(resolve("~\\sub", "linux"), "~\\sub");
+  });
+
+  it("maps Git Bash, MSYS, Cygwin and WSL drive paths to win32 paths on win32", () => {
+    assert.equal(resolve("/c/Users/me/.pi/agent", "win32"), "C:\\Users\\me\\.pi\\agent");
+    assert.equal(resolve("/mnt/c/Users/me/agent", "win32"), "C:\\Users\\me\\agent");
+    assert.equal(resolve("/cygdrive/d/agent", "win32"), "D:\\agent");
+    assert.equal(resolve("/c", "win32"), "C:\\");
+  });
+
+  it("leaves POSIX-looking paths alone on win32 when they are not drive paths", () => {
+    assert.equal(resolve("/usr/local/agent", "win32"), "/usr/local/agent");
+    assert.equal(resolve("/mnt/data/agent", "win32"), "/mnt/data/agent");
+  });
+
+  it("does not rewrite drive-style paths on POSIX platforms", () => {
+    assert.equal(resolve("/c/Users/me/agent", "linux"), "/c/Users/me/agent");
+    assert.equal(resolve("/mnt/c/agent", "darwin"), "/mnt/c/agent");
+  });
+
+  it("converts file:// URLs on every platform", () => {
+    assert.equal(resolve("file:///opt/pi-agent", "linux"), "/opt/pi-agent");
+    assert.equal(resolve("file://localhost/opt/pi-agent", "darwin"), "/opt/pi-agent");
   });
 });
 
