@@ -11,7 +11,7 @@ authoritative rules, commands, invariants, and release process live in
 - [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) — behavioral overview of how
   the runtime fits together (lifecycle, coordination, config trust, and
   credential storage).
-- [`README.md`](./README.md) — install, configuration, commands, and tools.
+- [`README.md`](./README.md) — overview, `builtin:mcp` comparison, quick start, and documentation index (detailed guides live in [`docs/CONFIGURATION.md`](./docs/CONFIGURATION.md), [`docs/TOOL-EXPOSURE.md`](./docs/TOOL-EXPOSURE.md), [`docs/COMMANDS-AND-DIAGNOSTICS.md`](./docs/COMMANDS-AND-DIAGNOSTICS.md), and [`docs/MCP-COMPLIANCE.md`](./docs/MCP-COMPLIANCE.md)).
 - [`OAUTH.md`](./OAUTH.md) — OAuth 2.1 flows, headless paste-back, and token storage.
 - [`SECURITY.md`](./SECURITY.md) — security scope and private reporting.
 
