@@ -999,8 +999,19 @@ describe("coverage and Qlty maintainability policy", () => {
     );
     assert.deepEqual(
       pkg.files,
-      ["src/", "README.md", "LICENSE"],
-      "package.json files must only ship src/, README.md, and LICENSE",
+      ["src/", "README.md", "CHANGELOG.md", "LICENSE"],
+      "package.json files must only ship src/, README.md, CHANGELOG.md, and LICENSE",
+    );
+    const changelog = readRepoFile("CHANGELOG.md");
+    assert.match(
+      changelog,
+      /^## \[Unreleased\]/m,
+      "CHANGELOG.md must keep an Unreleased section for the release workflow",
+    );
+    assert.match(
+      changelog,
+      /^## \[\d+\.\d+\.\d+\]/m,
+      "CHANGELOG.md must use Keep-a-Changelog version headings (## [X.Y.Z]) so Pi 1.8+ can render Extension Updates",
     );
     assert.deepEqual(
       pkg.pi?.extensions,

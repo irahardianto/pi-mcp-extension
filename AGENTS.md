@@ -18,7 +18,7 @@ node --import tsx/esm --test tests/release.test.ts  # release-flow harness (scri
 node --import tsx/esm --test tests/fuzz.test.ts      # property-based fuzz tests (fast-check)
 FAST_CHECK_SEED=123456789 node --import tsx/esm --test tests/fuzz.test.ts # replay exact fuzz seed
 node --import tsx/esm --test --test-name-pattern="collision" tests/tool-bridge.test.ts   # matching tests
-npm pack --dry-run                                   # tarball must contain only src/, README.md, LICENSE, package.json
+npm pack --dry-run                                   # tarball must contain only src/, README.md, CHANGELOG.md, LICENSE, package.json
 semgrep --test --metrics=off .semgrep/               # custom Semgrep rules against their fixtures
 semgrep scan --metrics=off --config p/typescript --config p/javascript --config p/github-actions --config .semgrep/ --error   # the CI scan
 gitleaks git --redact -v                             # secret scan of the full git history (uses .gitleaks.toml)
