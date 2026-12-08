@@ -311,6 +311,18 @@ export function isUiActive(): boolean {
 }
 
 /**
+ * Write already-sanitized slash-command output to stderr when no UI is active.
+ *
+ * Headless `-p` / `--mode json` runs discard `ctx.ui.notify(...)`, so the
+ * command's output would otherwise vanish. Multi-line output is kept verbatim
+ * (unlike `reportDiagnostic`, which collapses line breaks), so callers must sanitize.
+ */
+export function writeHeadlessCommandOutput(message: string): void {
+  if (uiActive) return;
+  console.error(message);
+}
+
+/**
  * Report a diagnostic event.
  *
  * - With a debug log: the event is written to the log file.

@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `/mcp`, `/mcp <name>`, `/mcp:start`, `/mcp:stop`, `/mcp:resources`, and `/mcp:auth` output is now written to stderr when no UI is active (`pi -p` / `--mode json`), instead of being silently discarded.
+
 ## [1.16.10] - 2026-12-08
 
 ### Fixed

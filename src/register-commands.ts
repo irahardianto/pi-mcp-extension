@@ -15,6 +15,7 @@ import {
 } from "./commands.js";
 import type { ConnectionCoordinator } from "./connection-coordinator.js";
 import { sanitizeLogText } from "./debug-log-format.js";
+import { writeHeadlessCommandOutput } from "./debug-log.js";
 import { AuthCancelledError } from "./errors.js";
 import type { ManagedServer, ServerManager } from "./server-manager.js";
 import { lookupServerSource, type ConfigProvenance } from "./server-provenance.js";
@@ -50,20 +51,31 @@ async function buildServerDetail(server: ManagedServer, deps: RegisterCommandsDe
   return formatServerDetail(snapshot, provenance);
 }
 
+/**
+ * Show slash-command output through the UI, and on stderr when no UI is active
+ * (headless `-p` / `--mode json`), where `ui.notify` is a no-op.
+ */
+// WHY: the message is already sanitized at each call site (sanitizeTerminalText or
+// formatters that sanitize); it is not re-sanitized here so `\n` formatting survives.
+function notifyCommand(ctx: ExtensionCommandContext, message: string, level: "info" | "warning" | "error"): void {
+  ctx.ui.notify(message, level);
+  if (!ctx.hasUI) writeHeadlessCommandOutput(message);
+}
+
 async function handleMcpStatus(args: string, ctx: ExtensionCommandContext, deps: RegisterCommandsDeps): Promise<void> {
   const { manager } = deps;
   const serverName = args.trim();
   if (!serverName) {
     // Summary view: all servers
-    ctx.ui.notify(manager.getStatusSummary(), "info");
+    notifyCommand(ctx, manager.getStatusSummary(), "info");
     return;
   }
   const server = manager.getServer(serverName);
   if (!server) {
-    ctx.ui.notify(`pi-mcp: No server named "${serverName}"`, "error");
+    notifyCommand(ctx, `pi-mcp: No server named "${serverName}"`, "error");
     return;
   }
-  ctx.ui.notify(await buildServerDetail(server, deps), "info");
+  notifyCommand(ctx, await buildServerDetail(server, deps), "info");
 }
 
 async function handleMcpStop(
@@ -74,18 +86,18 @@ async function handleMcpStop(
   const { manager, coordinator, bridge } = deps;
   const serverName = args.trim();
   if (!serverName) {
-    ctx.ui.notify("Usage: /mcp:stop <server-name>", "error");
+    notifyCommand(ctx, "Usage: /mcp:stop <server-name>", "error");
     return;
   }
   if (!manager.getServer(serverName)) {
-    ctx.ui.notify(`pi-mcp: No server named "${serverName}"`, "error");
+    notifyCommand(ctx, `pi-mcp: No server named "${serverName}"`, "error");
     return;
   }
   coordinator.cancelServer(serverName);
   coordinator.syncStatus(ctx);
   bridge.deactivateServer(serverName);
   await manager.stopServer(serverName);
-  ctx.ui.notify(`pi-mcp: Stopped ${serverName}`, "info");
+  notifyCommand(ctx, `pi-mcp: Stopped ${serverName}`, "info");
 }
 
 async function handleMcpStart(
@@ -96,12 +108,12 @@ async function handleMcpStart(
   const { manager, coordinator, bridge } = deps;
   const serverName = args.trim();
   if (!serverName) {
-    ctx.ui.notify("Usage: /mcp:start <server-name>", "error");
+    notifyCommand(ctx, "Usage: /mcp:start <server-name>", "error");
     return;
   }
   const server = manager.getServer(serverName);
   if (!server) {
-    ctx.ui.notify(`pi-mcp: No server named "${serverName}"`, "error");
+    notifyCommand(ctx, `pi-mcp: No server named "${serverName}"`, "error");
     return;
   }
   try {
@@ -109,12 +121,12 @@ async function handleMcpStart(
     bridge.restoreTreeDeactivatedDirectTools(serverName);
     const inactiveDirect = bridge.getInactiveDirectTools(serverName);
     if (inactiveDirect.length > 0) {
-      ctx.ui.notify(
+      notifyCommand(ctx,
         `pi-mcp: Started ${serverName}, but ${inactiveDirect.length} direct tool(s) remain inactive — run /mcp ${serverName} for details`,
         "warning",
       );
     } else {
-      ctx.ui.notify(`pi-mcp: Started ${serverName}`, "info");
+      notifyCommand(ctx, `pi-mcp: Started ${serverName}`, "info");
     }
   } catch (err) {
     if (err instanceof AuthCancelledError) {
@@ -122,11 +134,11 @@ async function handleMcpStart(
         server.config.auth && err.phase === "auth"
           ? err.message
           : `Connection cancelled for ${serverName}`;
-      ctx.ui.notify(`pi-mcp: ${sanitizeTerminalText(message)}`, "info");
+      notifyCommand(ctx, `pi-mcp: ${sanitizeTerminalText(message)}`, "info");
       return;
     }
     const msg = formatErrorMessage(err);
-    ctx.ui.notify(`pi-mcp: Failed to start ${serverName} — ${msg}`, "error");
+    notifyCommand(ctx, `pi-mcp: Failed to start ${serverName} — ${msg}`, "error");
   }
 }
 
@@ -138,11 +150,11 @@ async function handleMcpAuth(
   const { manager, coordinator, bridge } = deps;
   const { name, reset } = parseAuthArguments(args, manager.getAllServers().map((server) => server.name));
   if (!name) {
-    ctx.ui.notify("Usage: /mcp:auth <name> [--reset]", "error");
+    notifyCommand(ctx, "Usage: /mcp:auth <name> [--reset]", "error");
     return;
   }
   if (!manager.getServer(name)?.config.auth) {
-    ctx.ui.notify(`No OAuth server named ${name}`, "error");
+    notifyCommand(ctx, `No OAuth server named ${name}`, "error");
     return;
   }
   if (!reset && manager.getServer(name)?.state === "ready") {
@@ -153,9 +165,9 @@ async function handleMcpAuth(
   }
   try {
     await coordinator.connect(name, ctx, { reset });
-    ctx.ui.notify(`pi-mcp: ${name} ready`, "info");
+    notifyCommand(ctx, `pi-mcp: ${name} ready`, "info");
   } catch (err) {
-    ctx.ui.notify(
+    notifyCommand(ctx,
       `pi-mcp: ${sanitizeLogText(err instanceof Error ? err.message : String(err), 500)}`,
       err instanceof AuthCancelledError ? "info" : "error",
     );
@@ -238,11 +250,11 @@ async function describeServerResources(server: ManagedServer, deps: RegisterComm
 async function notifyResourceSummary(deps: RegisterCommandsDeps, ctx: ExtensionCommandContext): Promise<void> {
   const connected = deps.manager.getAllServers().filter((server) => server.state === "ready");
   if (connected.length === 0) {
-    ctx.ui.notify("pi-mcp: No connected MCP servers. Use /mcp:start <name> to connect one.", "info");
+    notifyCommand(ctx, "pi-mcp: No connected MCP servers. Use /mcp:start <name> to connect one.", "info");
     return;
   }
   const rows = await Promise.all(connected.map((server) => describeServerResources(server, deps)));
-  ctx.ui.notify(["pi-mcp: MCP resources", ...rows].join("\n"), "info");
+  notifyCommand(ctx, ["pi-mcp: MCP resources", ...rows].join("\n"), "info");
 }
 
 /** Resolve `/mcp:resources <server>` to a live client, notifying the user when it cannot. */
@@ -254,16 +266,16 @@ function resolveResourceTarget(
   const label = sanitizeTerminalText(serverName, { maxLength: 64 });
   const server = deps.manager.getServer(serverName);
   if (!server) {
-    ctx.ui.notify(`pi-mcp: No server named "${label}"`, "error");
+    notifyCommand(ctx, `pi-mcp: No server named "${label}"`, "error");
     return null;
   }
   const client = server.client;
   if (!client || server.state !== "ready") {
-    ctx.ui.notify(`pi-mcp: ${label} is not connected. Run /mcp:start ${label}.`, "error");
+    notifyCommand(ctx, `pi-mcp: ${label} is not connected. Run /mcp:start ${label}.`, "error");
     return null;
   }
   if (!supportsResources(client)) {
-    ctx.ui.notify(`pi-mcp: ${label} does not expose MCP resources.`, "info");
+    notifyCommand(ctx, `pi-mcp: ${label} does not expose MCP resources.`, "info");
     return null;
   }
   return { server, client };
@@ -278,10 +290,10 @@ async function notifyResourceList(
     const catalog = await deps.resources.getCatalog(target.server.name, target.client, {
       requestTimeoutMs: deps.manager.resolveRequestTimeoutMs(target.server),
     });
-    ctx.ui.notify(formatResourceCatalog(target.server.name, catalog), "info");
+    notifyCommand(ctx, formatResourceCatalog(target.server.name, catalog), "info");
   } catch (err) {
     const label = sanitizeTerminalText(target.server.name, { maxLength: 64 });
-    ctx.ui.notify(`pi-mcp: Failed to list resources for ${label} — ${formatErrorMessage(err)}`, "error");
+    notifyCommand(ctx, `pi-mcp: Failed to list resources for ${label} — ${formatErrorMessage(err)}`, "error");
   }
 }
 
@@ -295,10 +307,10 @@ async function notifyResourceContent(
     const content = await deps.resources.readResource(target.server.name, target.client, uri, {
       requestTimeoutMs: deps.manager.resolveRequestTimeoutMs(target.server),
     });
-    ctx.ui.notify(formatResourcePreview(target.server.name, uri, content), "info");
+    notifyCommand(ctx, formatResourcePreview(target.server.name, uri, content), "info");
   } catch (err) {
     const label = sanitizeTerminalText(uri, { maxLength: RESOURCE_FIELD_MAX_LENGTH });
-    ctx.ui.notify(`pi-mcp: Failed to read ${label} — ${formatErrorMessage(err)}`, "error");
+    notifyCommand(ctx, `pi-mcp: Failed to read ${label} — ${formatErrorMessage(err)}`, "error");
   }
 }
 
