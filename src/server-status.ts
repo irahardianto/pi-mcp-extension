@@ -98,6 +98,11 @@ export function formatStatusAuth(
 /** Short action hint for the `mcp_status` tool, or undefined when the server is healthy. */
 export function formatStatusError(lastError: unknown): string | undefined {
   if (!lastError) return undefined;
+  // WHY: AuthLockError extends AuthRequiredError, so the narrower lock case must be
+  // tested first or lock contention would be reported as missing credentials.
+  if (lastError instanceof AuthLockError) {
+    return "Another Pi process is authorizing this server; retry after it finishes";
+  }
   if (lastError instanceof AuthRequiredError) {
     return "Authorization required: use mcp_connect in an interactive Pi session";
   }

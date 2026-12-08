@@ -235,6 +235,12 @@ export class ServerManager {
     return this.servers.get(name);
   }
 
+  /** Retain an external auth failure only while the server remains stopped. */
+  recordServerError(name: string, error: Error): void {
+    const server = this.servers.get(name);
+    if (server?.state === "stopped") server.lastError = error;
+  }
+
   getAllServers(): ManagedServer[] {
     return Array.from(this.servers.values());
   }

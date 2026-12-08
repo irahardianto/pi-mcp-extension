@@ -9,6 +9,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 - `PI_CODING_AGENT_DIR` now resolves like Pi's `getAgentDir()`: `file://` URLs become filesystem paths, and on Windows `~\` and Git Bash / MSYS / Cygwin / WSL drive paths (`/c/...`, `/mnt/c/...`, `/cygdrive/c/...`) are normalized, so `mcp.json`, the debug log, and `mcp-auth/` are read from and written to the right directory (#353).
 
+## [1.16.10] - 2026-12-08
+
+### Fixed
+- When another Pi process holds an OAuth authorization lock, preserve and report the competing-lock error in both `/mcp <name>` and `mcp_status`, including after `/mcp:auth --reset`, rather than misleadingly advising reauthorization or omitting the failure (#356).
+
 ## [1.16.9] - 2026-12-08
 
 ### Fixed
