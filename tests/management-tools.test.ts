@@ -49,6 +49,12 @@ for (const { name, error, options, expected } of [
     expected: "MCP authorization requires an interactive Pi session.",
   },
   {
+    name: "an auth McpError without exposing its diagnostic text",
+    error: new McpError("private diagnostic", "server", "auth"),
+    options: {},
+    expected: "MCP authorization failed. Check the OAuth configuration or run /mcp:auth to retry.",
+  },
+  {
     name: "a protocol error as a discovery failure",
     error: new McpError("private diagnostic", "server", "protocol"),
     options: {},
