@@ -1882,7 +1882,7 @@ describe("ToolBridge", () => {
     assert.equal(bridge.hasAllIndirectToolsFiltered("filtered"), true);
     assert.deepEqual([...bridge.getServerExposures("filtered")], []);
     assert.equal(warnings.length, 3);
-    assert.match(warnings[2]!, /include mcp_\* in --tools/);
+    assert.match(warnings[2]!, /include mcp_filtered_\* in --tools/);
 
     bridge.deactivateServer("filtered");
     assert.equal(bridge.hasAllIndirectToolsFiltered("filtered"), false);

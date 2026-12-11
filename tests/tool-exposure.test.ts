@@ -13,6 +13,7 @@ import {
   collectConfiguredExposures,
   collectConnectedExposures,
   collectRequiredDiscoveryExposures,
+  formatServerToolFilterHint,
   normalizeExposureAlias,
   resolveDiscoveryActivation,
   resolveToolExposure,
@@ -28,6 +29,7 @@ import {
   collectReboundToolDefinitions,
   resolveServerNamespaceIds,
 } from "../src/tool-namespace.js";
+import { buildToolName, formatServerToolGlob } from "../src/tool-names.js";
 import {
   mergeRawToolExposures,
   reconcileLiveRefreshState,
@@ -444,13 +446,43 @@ describe("collectConfiguredExposures & resolveDiscoveryActivation", () => {
         ["ext_docs_ping", "direct"],
         ["ext_docs_search", "deferred"],
       ]),
-      allTools: [{ name: "read" }, { name: "codemode" }, { name: "ext_docs_ping" }],
+      allTools: [{ name: "read" }, reachingCodemode, { name: "ext_docs_ping" }],
     });
     assert.equal(filtered.allIndirectFiltered, true);
     assert.deepEqual([...filtered.exposures], ["direct"]);
     assert.ok(filtered.filteredWarning);
     assert.equal(filtered.filteredWarning.includes("\u001b"), false);
-    assert.match(filtered.filteredWarning, /include ext_\* in --tools/);
+    assert.match(filtered.filteredWarning, /include ext_evil__31mdocs_\* in --tools/);
+  });
+
+  it("reports filtered tools without a session hint when no discovery tool can reach them", () => {
+    for (const allTools of [[], [{ name: "read" }], [{ name: TOOL_SEARCH_TOOL_NAME }]]) {
+      const assessment = assessRegisteredServerExposures({
+        serverName: "docs",
+        toolPrefix: "mcp",
+        piExposures: new Map([["mcp_docs_search", "deferred"]]),
+        allTools,
+      });
+      assert.deepEqual(assessment, { exposures: new Set(), allIndirectFiltered: true });
+    }
+  });
+
+  it("formats server filters with the same sanitization and truncation as tool names", () => {
+    assert.equal(formatServerToolGlob("ext-bridge", "my-docs"), "ext_bridge_my_docs_*");
+    assert.equal(formatServerToolGlob("mcp_", "docs"), "mcp__docs_*");
+    const longServer = "a".repeat(60);
+    const longGlob = formatServerToolGlob("mcp", longServer);
+    assert.equal(longGlob, `mcp_${"a".repeat(51)}*`);
+    assert.ok(buildToolName("mcp", longServer, "search").startsWith(longGlob.slice(0, -1)));
+    assert.match(formatServerToolFilterHint("mcp", "secret:example"), /include the intended tool names in --tools/);
+  });
+
+  it("keeps an empty registry quiet and still diagnoses a nonempty registry with no discovery tools", () => {
+    const input = { exposures: ["codemode"] as const, activeTools: [] };
+    assert.deepEqual(resolveDiscoveryActivation({ ...input, allTools: [] }), { activate: [] });
+    const plan = resolveDiscoveryActivation({ ...input, allTools: [{ name: "read" }] });
+    assert.deepEqual(plan.activate, []);
+    assert.match(plan.unreachableWarning ?? "", /neither is active;/);
   });
 
   it("activates codemode and tool_search in deterministic order and ignores non-reaching impostors", () => {

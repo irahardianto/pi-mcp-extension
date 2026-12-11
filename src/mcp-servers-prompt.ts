@@ -100,7 +100,7 @@ function mapExposureToReachMode(
   }
   if (available.toolSearch) return "tool_search";
   // WHY: in Pi 1.3.0, `AgentSession._getCallableTools()` exposes both `codemode` and `deferred`
-  // tools to codemode scripts, so `--tools read,codemode,mcp_*` (without `tool_search`) can still
+  // tools to codemode scripts, so `--tools read,codemode,mcp_docs_*` (without `tool_search`) can still
   // reach `deferred` tools via `codemode` (#257).
   return available.codemode ? "codemode" : undefined;
 }
@@ -226,7 +226,7 @@ function preparePromptServers(
   );
   const prepared: PreparedPromptServer[] = [];
   for (const entry of servers) {
-    // WHY: when `mcp_connect` is inactive (e.g. `--tools read,codemode,mcp_*`), the model cannot
+    // WHY: when `mcp_connect` is inactive (e.g. `--tools read,codemode,mcp_docs_*`), the model cannot
     // connect a lazy/stopped server itself, so omit disconnected entries instead of instructing
     // it to call an unavailable `mcp_connect` tool (#257).
     if (!entry.connected && (entry.enabled === false || !available.mcpConnect)) continue;
