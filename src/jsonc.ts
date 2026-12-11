@@ -109,6 +109,10 @@ function consumeNextChunk(text: string, index: number): ConsumedChunk {
  * remain accurate. Unterminated `/*` block comments are left intact so `JSON.parse`
  * fails with a syntax error rather than silently truncating the document.
  *
+ * The BOM is removed rather than replaced by whitespace, so a syntax error on the first
+ * line reports its column against the BOM-less text — one less than the character's
+ * column in the file. Line numbers are unaffected. Pi's own `stripBom` does the same.
+ *
  * WHY: this module exists so `scripts/ruleset-audit.ts` and `tests/repo-policy.test.ts`
  * can read `.github/rulesets/*.json` with the same JSONC tolerance the runtime uses
  * for `mcp.json`. A future maintainer can add `// WHY: …` style comments to the
@@ -117,7 +121,13 @@ function consumeNextChunk(text: string, index: number): ConsumedChunk {
  */
 export function stripJsonComments(text: string): string {
   let out = "";
-  // A UTF-8 BOM is common in Windows-saved JSON files but invalid for JSON.parse.
+  // WHY: RFC 8259 §8.1 lets a parser ignore one leading BOM, and Windows editors
+  // (Notepad, PowerShell 5 `Set-Content -Encoding UTF8`) write one; JSON.parse does
+  // not, so a BOM-prefixed mcp.json would fail to parse and silently discard every
+  // configured server. Starting the scan after the code unit — instead of slicing or
+  // replacing it — allocates nothing and keeps every `\n` / `\r`, so `JSON.parse`
+  // error line numbers still match the on-disk file. A BOM anywhere else is a real
+  // syntax error and is deliberately left for JSON.parse to report.
   let index = text.charCodeAt(0) === 0xfeff ? 1 : 0;
 
   while (index < text.length) {
