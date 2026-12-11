@@ -8,14 +8,15 @@ import assert from "node:assert/strict";
 import { tmpdir } from "node:os";
 import { mkdir, writeFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, win32 } from "node:path";
-import * as configModule from "../src/config.js";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   agentDir,
   loadConfig as loadConfigFile,
   loadConfigWithOrigins,
   loadSessionConfigWithOrigins,
   parseRegisteredServerConfig,
+  resolveAgentEnvDir,
 } from "../src/config.js";
 import { stripJsonComments } from "../src/jsonc.js";
 import { McpError } from "../src/errors.js";
@@ -355,18 +356,25 @@ async function withAgentDir(
 }
 
 describe("agentDir", () => {
-  it("defaults to ~/.pi/agent", () => {
+  it("defaults to ~/.pi/agent when unset or empty", () => {
     assert.equal(agentDir({}), join(homedir(), ".pi", "agent"));
+    assert.equal(agentDir({ PI_CODING_AGENT_DIR: "" }), join(homedir(), ".pi", "agent"));
   });
 
   it("follows PI_CODING_AGENT_DIR, with tilde expansion", () => {
     assert.equal(agentDir({ PI_CODING_AGENT_DIR: "/opt/pi-agent" }), "/opt/pi-agent");
+    assert.equal(agentDir({ PI_CODING_AGENT_DIR: "~" }), homedir());
     assert.equal(agentDir({ PI_CODING_AGENT_DIR: "~/.pi-other/agent" }), join(homedir(), ".pi-other", "agent"));
   });
 
-  it("converts file:// URLs to filesystem paths like Pi's getAgentDir()", () => {
-    assert.equal(agentDir({ PI_CODING_AGENT_DIR: "file:///opt/pi-agent" }), "/opt/pi-agent");
-    assert.equal(agentDir({ PI_CODING_AGENT_DIR: "file://localhost/opt/pi-agent" }), "/opt/pi-agent");
+  it("converts file:// URLs to filesystem paths on the current platform", () => {
+    const sampleDir = join(tmpdir(), "pi-mcp-agent-dir");
+    const fileUrl = pathToFileURL(sampleDir);
+    const localhostUrl = new URL(fileUrl.href);
+    localhostUrl.hostname = "localhost";
+
+    assert.equal(agentDir({ PI_CODING_AGENT_DIR: fileUrl.href }), sampleDir);
+    assert.equal(agentDir({ PI_CODING_AGENT_DIR: localhostUrl.href }), sampleDir);
   });
 
   it("falls back to the raw value for a malformed file:// URL", () => {
@@ -374,42 +382,77 @@ describe("agentDir", () => {
   });
 });
 
-describe("agentDir resolveAgentEnvDir platform handling", () => {
-  // Namespace import + call-time lookup: the helper is new, so the file still loads without it.
-  const resolve = (value: string, platform: NodeJS.Platform) =>
-    configModule.resolveAgentEnvDir(value, platform);
+describe("resolveAgentEnvDir platform handling", () => {
+  const posixHome = "/home/me";
+  const winHome = "C:\\Users\\me";
 
-  it("expands ~ and ~/ on every platform", () => {
-    assert.equal(resolve("~", "linux"), homedir());
-    assert.equal(resolve("~/sub", "linux"), join(homedir(), "sub"));
-    assert.equal(resolve("~/sub", "win32"), join(homedir(), "sub"));
+  it("expands ~ and ~/ on every platform using the target platform path semantics", () => {
+    assert.equal(resolveAgentEnvDir("~", "linux", posixHome), posixHome);
+    assert.equal(resolveAgentEnvDir("~/sub", "linux", posixHome), "/home/me/sub");
+    assert.equal(resolveAgentEnvDir("~/sub/dir", "darwin", posixHome), "/home/me/sub/dir");
+    assert.equal(resolveAgentEnvDir("~", "win32", winHome), winHome);
+    assert.equal(resolveAgentEnvDir("~/sub/dir", "win32", winHome), "C:\\Users\\me\\sub\\dir");
   });
 
   it("expands Windows ~\\ paths on win32 only", () => {
-    assert.equal(resolve("~\\sub", "win32"), win32.join(homedir(), "sub"));
-    assert.equal(resolve("~\\sub", "linux"), "~\\sub");
+    assert.equal(resolveAgentEnvDir("~\\sub\\dir", "win32", winHome), "C:\\Users\\me\\sub\\dir");
+    assert.equal(resolveAgentEnvDir("~\\sub", "linux", posixHome), "~\\sub");
+    assert.equal(resolveAgentEnvDir("~\\sub", "darwin", posixHome), "~\\sub");
   });
 
-  it("maps Git Bash, MSYS, Cygwin and WSL drive paths to win32 paths on win32", () => {
-    assert.equal(resolve("/c/Users/me/.pi/agent", "win32"), "C:\\Users\\me\\.pi\\agent");
-    assert.equal(resolve("/mnt/c/Users/me/agent", "win32"), "C:\\Users\\me\\agent");
-    assert.equal(resolve("/cygdrive/d/agent", "win32"), "D:\\agent");
-    assert.equal(resolve("/c", "win32"), "C:\\");
+  it("maps Git Bash, MSYS, Cygwin, and WSL drive paths to win32 paths on win32", () => {
+    assert.equal(resolveAgentEnvDir("/c/Users/me/.pi/agent", "win32", winHome), "C:\\Users\\me\\.pi\\agent");
+    assert.equal(resolveAgentEnvDir("/mnt/c/Users/me/agent", "win32", winHome), "C:\\Users\\me\\agent");
+    assert.equal(resolveAgentEnvDir("/MNT/c/Users/me/agent", "win32", winHome), "C:\\Users\\me\\agent");
+    assert.equal(resolveAgentEnvDir("/cygdrive/d/agent", "win32", winHome), "D:\\agent");
+    assert.equal(resolveAgentEnvDir("/CYGDRIVE/d/agent", "win32", winHome), "D:\\agent");
+    assert.equal(resolveAgentEnvDir("/c", "win32", winHome), "C:\\");
+    assert.equal(resolveAgentEnvDir("/c/", "win32", winHome), "C:\\");
+    assert.equal(resolveAgentEnvDir("/c/Users/me/../other", "win32", winHome), "C:\\Users\\me\\..\\other");
+    assert.equal(resolveAgentEnvDir("/c//Users/me", "win32", winHome), "C:\\\\Users\\me");
   });
 
-  it("leaves POSIX-looking paths alone on win32 when they are not drive paths", () => {
-    assert.equal(resolve("/usr/local/agent", "win32"), "/usr/local/agent");
-    assert.equal(resolve("/mnt/data/agent", "win32"), "/mnt/data/agent");
+  it("leaves non-drive, UNC, and mixed-backslash paths alone on win32", () => {
+    assert.equal(resolveAgentEnvDir("/usr/local/agent", "win32", winHome), "/usr/local/agent");
+    assert.equal(resolveAgentEnvDir("/mnt/data/agent", "win32", winHome), "/mnt/data/agent");
+    assert.equal(resolveAgentEnvDir("//server/share/agent", "win32", winHome), "//server/share/agent");
+    assert.equal(resolveAgentEnvDir("/c/foo\\bar", "win32", winHome), "/c/foo\\bar");
   });
 
   it("does not rewrite drive-style paths on POSIX platforms", () => {
-    assert.equal(resolve("/c/Users/me/agent", "linux"), "/c/Users/me/agent");
-    assert.equal(resolve("/mnt/c/agent", "darwin"), "/mnt/c/agent");
+    assert.equal(resolveAgentEnvDir("/c/Users/me/agent", "linux", posixHome), "/c/Users/me/agent");
+    assert.equal(resolveAgentEnvDir("/mnt/c/agent", "darwin", posixHome), "/mnt/c/agent");
+    assert.equal(resolveAgentEnvDir("/cygdrive/d/agent", "linux", posixHome), "/cygdrive/d/agent");
   });
 
-  it("converts file:// URLs on every platform", () => {
-    assert.equal(resolve("file:///opt/pi-agent", "linux"), "/opt/pi-agent");
-    assert.equal(resolve("file://localhost/opt/pi-agent", "darwin"), "/opt/pi-agent");
+  it("converts file:// URLs using target platform semantics on both POSIX and win32", () => {
+    assert.equal(resolveAgentEnvDir("file:///opt/pi-agent", "linux", posixHome), "/opt/pi-agent");
+    assert.equal(resolveAgentEnvDir("file://localhost/opt/pi-agent", "darwin", posixHome), "/opt/pi-agent");
+    assert.equal(resolveAgentEnvDir("file:///opt/my%20agent", "linux", posixHome), "/opt/my agent");
+
+    assert.equal(
+      resolveAgentEnvDir("file:///C:/Users/me/.pi/agent", "win32", winHome),
+      "C:\\Users\\me\\.pi\\agent",
+    );
+    assert.equal(
+      resolveAgentEnvDir("file:///C:/Users/me/my%20agent", "win32", winHome),
+      "C:\\Users\\me\\my agent",
+    );
+    assert.equal(
+      resolveAgentEnvDir("file://server/share/agent", "win32", winHome),
+      "\\\\server\\share\\agent",
+    );
+  });
+
+  it("falls back to the raw value for malformed or platform-incompatible file:// URLs", () => {
+    assert.equal(resolveAgentEnvDir("file://[bad", "linux", posixHome), "file://[bad");
+    assert.equal(resolveAgentEnvDir("file://[bad", "win32", winHome), "file://[bad");
+    assert.equal(resolveAgentEnvDir("file:///opt/pi-agent", "win32", winHome), "file:///opt/pi-agent");
+  });
+
+  it("does not trim whitespace or strip leading @ (matches Pi getAgentDir)", () => {
+    assert.equal(resolveAgentEnvDir("  ~/sub  ", "linux", posixHome), "  ~/sub  ");
+    assert.equal(resolveAgentEnvDir("@/opt/pi-agent", "linux", posixHome), "@/opt/pi-agent");
   });
 });
 
@@ -423,6 +466,19 @@ describe("loadConfig with PI_CODING_AGENT_DIR", () => {
       const cfg = await loadConfigFile(cwd);
       assert.equal(cfg.settings.toolPrefix, "mcp_");
       assert.deepEqual(Object.keys(cfg.mcpServers), ["g"]);
+    });
+  });
+
+  it("reads the global config when PI_CODING_AGENT_DIR is a file:// URL", async () => {
+    await withAgentDir(async (agent, cwd) => {
+      await writeFile(
+        join(agent, "mcp.json"),
+        JSON.stringify({ settings: { toolPrefix: "fileurl_" }, mcpServers: { srv: { command: "true" } } }),
+      );
+      process.env.PI_CODING_AGENT_DIR = pathToFileURL(agent).href;
+      const cfg = await loadConfigFile(cwd);
+      assert.equal(cfg.settings.toolPrefix, "fileurl_");
+      assert.deepEqual(Object.keys(cfg.mcpServers), ["srv"]);
     });
   });
 

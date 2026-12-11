@@ -14,7 +14,7 @@
 
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, win32 } from "node:path";
+import { join, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { callbackServerConfigFromRedirectUrl } from "./callback-url.js";
@@ -441,9 +441,11 @@ function mergeConfigs(
 }
 
 /**
- * Pi's agent directory, resolved the way Pi resolves it (`getAgentDir()` in
- * @earendil-works/pi-coding-agent): $PI_CODING_AGENT_DIR when set (tilde expanded), else
- * ~/.pi/agent. Pi profiles and alternative agent dirs only work through that variable.
+ * Pi's agent directory, resolved the way Pi 1.3.0 resolves it (`getAgentDir()` in
+ * `@earendil-works/pi-coding-agent`): `$PI_CODING_AGENT_DIR` when non-empty (expanding `~` / `~/`
+ * everywhere, `~\` and Git Bash / MSYS / Cygwin / WSL drive paths on `win32`, and `file://` URLs
+ * via `fileURLToPath`), else `~/.pi/agent`. Pi profiles and alternative agent dirs only work
+ * through that variable.
  */
 export function agentDir(env: NodeJS.ProcessEnv = process.env): string {
   const fromEnv = env.PI_CODING_AGENT_DIR;
@@ -451,42 +453,64 @@ export function agentDir(env: NodeJS.ProcessEnv = process.env): string {
   return join(homedir(), ".pi", "agent");
 }
 
+const WIN32_SHELL_DRIVE_PATH = /^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i;
+
 /**
- * Resolves a raw `PI_CODING_AGENT_DIR` value the way Pi's getAgentDir() does: `~` and `~/`
- * expand to the home directory on every platform; on `win32` also `~\`, and Git Bash / MSYS /
- * Cygwin / WSL drive paths (`/c/...`, `/mnt/c/...`, `/cygdrive/c/...`) become `C:\...`; every
- * platform converts `file://` URLs with fileURLToPath. The platform is injectable so Linux CI
- * can exercise the `win32` branch.
+ * Mirrors Pi 1.3.0's `normalizeWindowsShellPath()`: converts Git Bash, MSYS, Cygwin, and WSL
+ * drive paths (`/c/...`, `/mnt/c/...`, `/cygdrive/c/...`) to native `C:\...` paths while leaving
+ * UNC (`//...`), non-drive POSIX paths, and mixed backslash paths untouched.
  */
-export function resolveAgentEnvDir(envDir: string, platform: NodeJS.Platform = process.platform): string {
-  if (envDir === "~") return homedir();
-  if (envDir.startsWith("~/")) return join(homedir(), envDir.slice(2));
-  if (platform === "win32") return resolveWin32AgentDir(envDir);
-  return fileUrlToPath(envDir);
-}
-
-const WIN32_SHELL_DRIVE_PATH = /^\/(?:mnt\/|cygdrive\/)?([a-zA-Z])(?:\/(.*))?$/;
-
-function resolveWin32AgentDir(envDir: string): string {
-  if (envDir.startsWith("~\\")) return win32.join(homedir(), envDir.slice(2));
-  const drive = WIN32_SHELL_DRIVE_PATH.exec(envDir);
-  if (drive === null) return fileUrlToPath(envDir);
-  const [, letter = "", rest = ""] = drive;
-  return win32.normalize(`${letter.toUpperCase()}:/${rest}`);
+function normalizeWindowsShellPath(filePath: string): string {
+  if (!filePath.startsWith("/") || filePath.startsWith("//") || filePath.includes("\\")) {
+    return filePath;
+  }
+  const match = WIN32_SHELL_DRIVE_PATH.exec(filePath);
+  if (match === null) return filePath;
+  const [, letter = "", rest] = match;
+  const suffix = rest === undefined ? "" : rest.replaceAll("/", "\\");
+  return `${letter.toUpperCase()}:\\${suffix}`;
 }
 
 /**
- * Pi's getAgentDir() converts `file://` URLs with fileURLToPath. A malformed URL is kept
- * verbatim so bootstrap never throws on a bad environment value.
+ * Converts `file://` URLs with `fileURLToPath`, honoring the target platform's path semantics.
+ * Unlike Pi's `normalizePath()`, a malformed or platform-incompatible `file://` value is kept
+ * verbatim so a bad environment variable never crashes extension bootstrap.
  */
-function fileUrlToPath(value: string): string {
+function fileUrlToPath(value: string, isWin32: boolean): string {
   if (!value.startsWith("file://")) return value;
   try {
-    return fileURLToPath(value);
+    return fileURLToPath(value, { windows: isWin32 });
   } catch {
-    // WHY: malformed file:// values must not crash extension bootstrap; keep the raw string as Pi does.
+    // WHY: deliberate defensive fallback beyond Pi's `normalizePath()` — a malformed or
+    // platform-incompatible `file://` value must not crash extension bootstrap.
     return value;
   }
+}
+
+/**
+ * Resolves a raw `PI_CODING_AGENT_DIR` value the way Pi 1.3.0's `getAgentDir()` does:
+ * - On `win32`, converts Git Bash / MSYS / Cygwin / WSL drive paths (`/c/...`, `/mnt/c/...`,
+ *   `/cygdrive/c/...`) to `C:\...` and expands `~\` against the home directory.
+ * - On every platform, expands `~` and `~/` against the home directory and converts `file://`
+ *   URLs with `fileURLToPath` (keeping malformed URLs verbatim so bootstrap never throws).
+ *
+ * `platform` and `homeDir` are injectable so Linux, macOS, and Windows CI can deterministically
+ * exercise every platform branch without platform skips.
+ */
+export function resolveAgentEnvDir(
+  envDir: string,
+  platform: NodeJS.Platform = process.platform,
+  homeDir: string = homedir(),
+): string {
+  const isWin32 = platform === "win32";
+  const normalized = isWin32 ? normalizeWindowsShellPath(envDir) : envDir;
+  if (normalized === "~") return homeDir;
+  const isTildeSubpath = normalized.startsWith("~/") || (isWin32 && normalized.startsWith("~\\"));
+  if (isTildeSubpath) {
+    const pathJoin = isWin32 ? win32.join : posix.join;
+    return pathJoin(homeDir, normalized.slice(2));
+  }
+  return fileUrlToPath(normalized, isWin32);
 }
 
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
