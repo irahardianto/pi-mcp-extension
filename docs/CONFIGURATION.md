@@ -1,6 +1,6 @@
 # Configuration Reference
 
-`pi-mcp-extension` loads server definitions from JSON/JSONC files (`//` line and `/* */` block comments are supported) and from Pi 1.x extensions calling `pi.registerMcpServer()`.
+`pi-mcp-extension` loads server definitions from JSON/JSONC files (a UTF-8 BOM at the start of the file, `//` line and `/* */` block comments are supported) and from Pi 1.x extensions calling `pi.registerMcpServer()`.
 
 ## Config Sources & Precedence
 
