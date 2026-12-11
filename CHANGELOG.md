@@ -6,6 +6,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- `PI_CODING_AGENT_DIR` now resolves like Pi's `getAgentDir()`: `file://` URLs become filesystem paths, and on Windows `~\` and Git Bash / MSYS / Cygwin / WSL drive paths (`/c/...`, `/mnt/c/...`, `/cygdrive/c/...`) are normalized, so `mcp.json`, the debug log, and `mcp-auth/` are read from and written to the right directory (#353).
+
 ## [1.16.12] - 2026-12-11
 
 ### Fixed
