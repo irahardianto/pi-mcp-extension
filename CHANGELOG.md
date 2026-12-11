@@ -9,6 +9,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 - `PI_CODING_AGENT_DIR` now resolves like Pi's `getAgentDir()`: `file://` URLs become filesystem paths, and on Windows `~\` and Git Bash / MSYS / Cygwin / WSL drive paths (`/c/...`, `/mnt/c/...`, `/cygdrive/c/...`) are normalized, so `mcp.json`, the debug log, and `mcp-auth/` are read from and written to the right directory (#353).
 
+## [1.16.12] - 2026-12-11
+
+### Fixed
+- Accept a leading UTF-8 byte order mark (BOM) in Windows-saved global and project `mcp.json` files, preserving JSONC comment handling and syntax-error line numbers (#352).
+
 ## [1.16.11] - 2026-12-09
 
 ### Fixed
