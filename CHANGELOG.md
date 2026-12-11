@@ -6,6 +6,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- Accept a leading UTF-8 byte order mark (BOM) in Windows-saved global and project `mcp.json` files, preserving JSONC comment handling and syntax-error line numbers (#352).
+
 ## [1.16.11] - 2026-12-09
 
 ### Fixed
