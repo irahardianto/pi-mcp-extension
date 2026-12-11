@@ -51,7 +51,7 @@ Pi 1.x ships a built-in MCP extension (`builtin:mcp`). `pi-mcp-extension` is a d
    }
    ```
 
-3. **Create a config file** at `~/.pi/agent/mcp.json` (global) or `.pi/mcp.json` (trusted project). JSONC comments (`//` and `/* */`) are supported:
+3. **Create a config file** at `~/.pi/agent/mcp.json` (global) or `.pi/mcp.json` (trusted project). JSONC comments (`//` and `/* */`) and a UTF-8 byte order mark at the start of the file (as written by Windows editors) are supported:
    ```jsonc
    {
      "mcpServers": {
