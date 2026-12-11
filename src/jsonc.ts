@@ -6,7 +6,7 @@
  *
  * The only behaviour this module performs is `stripJsonComments` — a single-pass
  * character scan that removes `//` line comments and `/* ... *\/` block comments
- * while leaving the rest of the document byte-equivalent. Comments inside
+ * and skips a leading UTF-8 BOM while preserving other content. Comments inside
  * double-quoted strings are preserved verbatim, so a JSON value such as
  * `"https://example.com/foo"` is never accidentally truncated. Trailing commas
  * (the other common JSONC extension) are **not** handled here — none of the
@@ -103,7 +103,7 @@ function consumeNextChunk(text: string, index: number): ConsumedChunk {
 
 /**
  * Strip `//` line comments and `/* ... *\/` block comments outside of double-quoted
- * JSON strings in a single character-by-character pass.
+ * JSON strings in a single character-by-character pass, skipping a leading UTF-8 BOM.
  *
  * Preserves `\n` and `\r` characters so line numbers in `JSON.parse` error messages
  * remain accurate. Unterminated `/*` block comments are left intact so `JSON.parse`
@@ -117,7 +117,8 @@ function consumeNextChunk(text: string, index: number): ConsumedChunk {
  */
 export function stripJsonComments(text: string): string {
   let out = "";
-  let index = 0;
+  // A UTF-8 BOM is common in Windows-saved JSON files but invalid for JSON.parse.
+  let index = text.charCodeAt(0) === 0xfeff ? 1 : 0;
 
   while (index < text.length) {
     const consumed = consumeNextChunk(text, index);
