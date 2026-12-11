@@ -55,8 +55,9 @@ async function buildServerDetail(server: ManagedServer, deps: RegisterCommandsDe
  * Show slash-command output through the UI, and on stderr when no UI is active
  * (headless `-p` / `--mode json`), where `ui.notify` is a no-op.
  */
-// WHY: the message is already sanitized at each call site (sanitizeTerminalText or
-// formatters that sanitize); it is not re-sanitized here so `\n` formatting survives.
+// WHY: Callers sanitize interpolated names/errors while preserving intentional `\n`
+// formatting; `writeHeadlessCommandOutput` also strips terminal escapes per line as
+// a safety net without collapsing line breaks or capping multi-line command output.
 function notifyCommand(ctx: ExtensionCommandContext, message: string, level: "info" | "warning" | "error"): void {
   ctx.ui.notify(message, level);
   if (!ctx.hasUI) writeHeadlessCommandOutput(message);
@@ -72,7 +73,7 @@ async function handleMcpStatus(args: string, ctx: ExtensionCommandContext, deps:
   }
   const server = manager.getServer(serverName);
   if (!server) {
-    notifyCommand(ctx, `pi-mcp: No server named "${serverName}"`, "error");
+    notifyCommand(ctx, `pi-mcp: No server named "${sanitizeTerminalText(serverName)}"`, "error");
     return;
   }
   notifyCommand(ctx, await buildServerDetail(server, deps), "info");
@@ -89,15 +90,16 @@ async function handleMcpStop(
     notifyCommand(ctx, "Usage: /mcp:stop <server-name>", "error");
     return;
   }
+  const label = sanitizeTerminalText(serverName);
   if (!manager.getServer(serverName)) {
-    notifyCommand(ctx, `pi-mcp: No server named "${serverName}"`, "error");
+    notifyCommand(ctx, `pi-mcp: No server named "${label}"`, "error");
     return;
   }
   coordinator.cancelServer(serverName);
   coordinator.syncStatus(ctx);
   bridge.deactivateServer(serverName);
   await manager.stopServer(serverName);
-  notifyCommand(ctx, `pi-mcp: Stopped ${serverName}`, "info");
+  notifyCommand(ctx, `pi-mcp: Stopped ${label}`, "info");
 }
 
 async function handleMcpStart(
@@ -111,9 +113,10 @@ async function handleMcpStart(
     notifyCommand(ctx, "Usage: /mcp:start <server-name>", "error");
     return;
   }
+  const label = sanitizeTerminalText(serverName);
   const server = manager.getServer(serverName);
   if (!server) {
-    notifyCommand(ctx, `pi-mcp: No server named "${serverName}"`, "error");
+    notifyCommand(ctx, `pi-mcp: No server named "${label}"`, "error");
     return;
   }
   try {
@@ -121,24 +124,25 @@ async function handleMcpStart(
     bridge.restoreTreeDeactivatedDirectTools(serverName);
     const inactiveDirect = bridge.getInactiveDirectTools(serverName);
     if (inactiveDirect.length > 0) {
-      notifyCommand(ctx,
-        `pi-mcp: Started ${serverName}, but ${inactiveDirect.length} direct tool(s) remain inactive — run /mcp ${serverName} for details`,
+      notifyCommand(
+        ctx,
+        `pi-mcp: Started ${label}, but ${inactiveDirect.length} direct tool(s) remain inactive — run /mcp ${label} for details`,
         "warning",
       );
     } else {
-      notifyCommand(ctx, `pi-mcp: Started ${serverName}`, "info");
+      notifyCommand(ctx, `pi-mcp: Started ${label}`, "info");
     }
   } catch (err) {
     if (err instanceof AuthCancelledError) {
       const message =
         server.config.auth && err.phase === "auth"
           ? err.message
-          : `Connection cancelled for ${serverName}`;
+          : `Connection cancelled for ${label}`;
       notifyCommand(ctx, `pi-mcp: ${sanitizeTerminalText(message)}`, "info");
       return;
     }
     const msg = formatErrorMessage(err);
-    notifyCommand(ctx, `pi-mcp: Failed to start ${serverName} — ${msg}`, "error");
+    notifyCommand(ctx, `pi-mcp: Failed to start ${label} — ${msg}`, "error");
   }
 }
 
@@ -153,8 +157,16 @@ async function handleMcpAuth(
     notifyCommand(ctx, "Usage: /mcp:auth <name> [--reset]", "error");
     return;
   }
+  const label = sanitizeTerminalText(name);
   if (!manager.getServer(name)?.config.auth) {
-    notifyCommand(ctx, `No OAuth server named ${name}`, "error");
+    notifyCommand(ctx, `No OAuth server named ${label}`, "error");
+    return;
+  }
+  if (!ctx.hasUI) {
+    // WHY: `/mcp:auth` (including `--reset`) requires an interactive session to complete OAuth.
+    // Failing up front avoids tearing down a ready server or surfacing a circular "use /mcp:auth"
+    // hint in headless `-p` / `--mode json` runs (#351).
+    notifyCommand(ctx, "pi-mcp: MCP authorization requires an interactive Pi session.", "error");
     return;
   }
   if (!reset && manager.getServer(name)?.state === "ready") {
@@ -165,9 +177,10 @@ async function handleMcpAuth(
   }
   try {
     await coordinator.connect(name, ctx, { reset });
-    notifyCommand(ctx, `pi-mcp: ${name} ready`, "info");
+    notifyCommand(ctx, `pi-mcp: ${label} ready`, "info");
   } catch (err) {
-    notifyCommand(ctx,
+    notifyCommand(
+      ctx,
       `pi-mcp: ${sanitizeLogText(err instanceof Error ? err.message : String(err), 500)}`,
       err instanceof AuthCancelledError ? "info" : "error",
     );

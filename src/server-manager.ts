@@ -273,7 +273,7 @@ export class ServerManager {
     const lines = all.map((s) => {
       const icon = s.state === "ready" ? "✓" : s.state === "starting" ? "⟳" : "✗";
       const err = s.lastError ? ` — ${sanitizeLogText(s.lastError.message, 500)}` : "";
-      return `  ${icon} ${s.name} (${s.state})${err}`;
+      return `  ${icon} ${sanitizeTerminalText(s.name)} (${s.state})${err}`;
     });
     const ready = all.filter((s) => s.state === "ready").length;
     return [`MCP: ${ready}/${all.length} servers ready`, ...lines].join("\n");

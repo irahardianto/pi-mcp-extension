@@ -1319,8 +1319,14 @@ await server.connect(new StdioServerTransport());
     assert.equal(listed.servers[0].server, "docs");
     assert.ok(listed.servers[0].resources.length > 0);
 
-    await mockExt.commands.get("mcp:stop").handler("list", ctx);
-    await mockExt.commands.get("mcp:stop").handler("read", ctx);
+    const originalError = console.error;
+    console.error = () => {};
+    try {
+      await mockExt.commands.get("mcp:stop").handler("list", ctx);
+      await mockExt.commands.get("mcp:stop").handler("read", ctx);
+    } finally {
+      console.error = originalError;
+    }
     assert.ok(mockExt.tools.get("mcp_list_resources").description.includes("List MCP resources"));
     assert.ok(mockExt.tools.get("mcp_read_resource").description.includes("Read one MCP resource"));
 
@@ -1337,7 +1343,12 @@ await server.connect(new StdioServerTransport());
     await mockExt.events.get("session_start")({}, ctx);
     assert.equal(mockExt.tools.get("git_commit_amend").description, "Peer git amend");
     assert.ok(mockExt.activeTools.includes("git_commit_amend"));
-    await mockExt.commands.get("mcp:stop").handler("commit", ctx);
+    console.error = () => {};
+    try {
+      await mockExt.commands.get("mcp:stop").handler("commit", ctx);
+    } finally {
+      console.error = originalError;
+    }
     assert.equal(mockExt.tools.get("git_commit_amend").description, "Peer git amend");
     assert.ok(mockExt.activeTools.includes("git_commit_amend"));
   } finally {

@@ -8,7 +8,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 - `PI_CODING_AGENT_DIR` now resolves like Pi's `getAgentDir()`: `file://` URLs become filesystem paths, and on Windows `~\` and Git Bash / MSYS / Cygwin / WSL drive paths (`/c/...`, `/mnt/c/...`, `/cygdrive/c/...`) are normalized, so `mcp.json`, the debug log, and `mcp-auth/` are read from and written to the right directory (#353).
-- `/mcp`, `/mcp <name>`, `/mcp:start`, `/mcp:stop`, `/mcp:resources`, and `/mcp:auth` output is now written to stderr when no UI is active (`pi -p` / `--mode json`), instead of being silently discarded (#351).
+- `/mcp`, `/mcp <name>`, `/mcp:start`, `/mcp:stop`, `/mcp:resources`, and `/mcp:auth` now write sanitized, multi-line-preserving output to `stderr` when no UI is active (`pi -p` / `--mode json`) instead of discarding it, and headless `/mcp:auth` (including `--reset`) immediately reports that interactive authorization requires an interactive Pi session (#351).
 
 ## [1.16.12] - 2026-12-11
 
