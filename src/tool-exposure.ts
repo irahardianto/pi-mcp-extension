@@ -15,6 +15,7 @@
  * registering and activating every discovered tool exactly as before (#257).
  */
 
+import { formatServerToolGlob } from "./tool-names.js";
 import { sanitizeNamespaceText } from "./tool-namespace.js";
 
 /** Exposure levels Pi accepts for MCP tools; Pi's `codemode-deferred` alias is normalized away. */
@@ -230,17 +231,26 @@ export function assessRegisteredServerExposures(
     input.piExposures,
     registeredNames,
   );
-  if (!allIndirectFiltered) {
-    return { exposures, allIndirectFiltered: false };
+  if (!allIndirectFiltered || !hasAnyReachingTool(input.allTools)) {
+    return { exposures, allIndirectFiltered };
   }
-  const safeServer = sanitizeNamespaceText(input.serverName, 120) ?? input.serverName;
+  const safeServer = sanitizeNamespaceText(input.serverName, 120);
+  const server = safeServer === undefined ? "this server" : `"${safeServer}"`;
   return {
     exposures,
     allIndirectFiltered: true,
     filteredWarning:
-      `Indirect MCP tools from "${safeServer}" were filtered out by Pi tool restrictions ` +
-      `(--tools / --exclude-tools); include ${input.toolPrefix}_* in --tools so codemode and tool_search can reach them.`,
+      `Indirect MCP tools from ${server} were filtered out by Pi tool restrictions ` +
+      `(--tools / --exclude-tools); ${formatServerToolFilterHint(input.toolPrefix, input.serverName)}.`,
   };
+}
+
+export function formatServerToolFilterHint(prefix: string, serverName: string): string {
+  // WHY: redact before identifier normalization, which removes credential delimiters.
+  const source = `${prefix} ${serverName}`;
+  const redacted = sanitizeNamespaceText(source, Infinity)?.includes("[REDACTED]");
+  const tools = redacted ? "the intended tool names" : formatServerToolGlob(prefix, serverName);
+  return `include ${tools} in --tools so codemode and tool_search can reach them`;
 }
 
 export interface DiscoveryActivationInput {
@@ -262,6 +272,10 @@ export function hasReachingTool(allTools: readonly RegisteredToolSummary[], name
   // WHY: only Pi's reaching discovery tools declare `reachesTools`; an unrelated tool of the
   // same name from another extension must never be auto-activated or advertised as reaching (#257).
   return allTools.some((tool) => tool.name === name && Boolean(tool.reachesTools));
+}
+
+function hasAnyReachingTool(allTools: readonly RegisteredToolSummary[]): boolean {
+  return hasReachingTool(allTools, CODEMODE_TOOL_NAME) || hasReachingTool(allTools, TOOL_SEARCH_TOOL_NAME);
 }
 
 function selectDiscoveryTools(
@@ -293,7 +307,7 @@ export function resolveDiscoveryActivation(
   const exposureSet = new Set(input.exposures);
   const needsCodemode = exposureSet.has("codemode");
   const needsToolSearch = exposureSet.has("deferred");
-  if (!needsCodemode && !needsToolSearch) return { activate: [] };
+  if (input.allTools.length === 0 || (!needsCodemode && !needsToolSearch)) return { activate: [] };
 
   const autoEnable = input.autoEnableCodemode !== false;
   const hasCodemode = hasReachingTool(input.allTools, CODEMODE_TOOL_NAME);
