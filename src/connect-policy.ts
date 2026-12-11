@@ -222,6 +222,22 @@ export function isNonFatalClientError(rawMsg: string): boolean {
   );
 }
 
+/**
+ * Whether an error is a JSON-RPC parse failure: the SDK's `JSON.parse` (`SyntaxError`) or its
+ * message schema check (`ZodError`), both raised while reading a line of the child's stdout.
+ */
+export function isStdoutParseError(err: unknown): boolean {
+  return err instanceof SyntaxError || (err instanceof Error && err.name === "ZodError");
+}
+
+/**
+ * Whether a stdio `client.onerror` should be recorded as stdout output: a parse failure that is
+ * not a non-fatal notification or protocol error (`text` is its sanitized message).
+ */
+export function isRecordableStdioStdoutError(transport: TransportType, err: unknown, text: string): boolean {
+  return transport === "stdio" && isStdoutParseError(err) && !isNonFatalClientError(text);
+}
+
 export type TransportType = ServerConfig["transport"];
 
 /**
