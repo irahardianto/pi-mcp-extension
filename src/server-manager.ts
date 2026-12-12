@@ -39,6 +39,7 @@ import { createTransport } from "./transport-factory.js";
 import {
   classifyClientError,
   classifyConnectFailure,
+  isRecordableStdioStdoutError,
   type ClientErrorAction,
   type ConnectFailureAction,
 } from "./connect-policy.js";
@@ -712,13 +713,38 @@ export class ServerManager {
     action: Extract<ClientErrorAction, { kind: "ignore" }>,
     err: unknown,
   ): void {
-    if (action.diagnostic !== "server.notification_error") return;
+    if (action.diagnostic !== "server.notification_error") {
+      this._recordStdioStdoutError(server, err);
+      return;
+    }
     reportDiagnostic({
       level: "info",
       event: "server.notification_error",
       server: server.name,
       message: clientErrorMessage(err),
       fields: { transport: server.config.transport },
+    });
+  }
+
+  /**
+   * Record a stdio `client.onerror` that is a JSON-RPC parse failure: non-JSON text the child
+   * wrote to stdout, which the SDK skips after reporting it. Other stdio errors (spawn failures,
+   * `write EPIPE`) and notification-handler errors are not stdout output and are not recorded here.
+   * The text is sanitized with `sanitizeStderrLine` and redacted by `_appendStderr`, because a
+   * JSON.parse SyntaxError quotes the offending stdout prefix, which may hold a credential.
+   */
+  private _recordStdioStdoutError(server: ManagedServer, err: unknown): void {
+    // WHY: clientErrorMessage is sanitizeTerminalText, the same sanitizer as sanitizeStderrLine.
+    const text = clientErrorMessage(err);
+    if (!isRecordableStdioStdoutError(server.config.transport, err, text)) return;
+    const message = `stdout: ${text}`;
+    this._appendStderr(server, message);
+    reportDiagnostic({
+      level: "info",
+      event: "server.stdio_stdout_error",
+      server: server.name,
+      message: `Server ${server.name} stdio error: ${message}`,
+      fields: { transport: "stdio" },
     });
   }
 
@@ -816,6 +842,12 @@ export class ServerManager {
 
     const client = this._createClient(server, cwd, signal);
     server.client = client;
+    // WHY: stdio JSON-RPC parse errors (non-JSON text written to the child's stdout) surface
+    // through client.onerror, which is only wired after the handshake. Attach a recorder now
+    // so they reach stderrLog and the debug log; _wireDisconnectRecovery replaces it on success.
+    client.onerror = (err) => {
+      this._recordStdioStdoutError(server, err);
+    };
 
     try {
       await this._handshakeAndDiscover({ server, client, transport, timeoutMs, signal, currentCwd });

@@ -3,7 +3,7 @@
  * Spawns the real mock-server.ts over stdio to verify end-to-end behavior.
  */
 
-import { describe, it, before, after } from "node:test";
+import { describe, it, before, after, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -2500,5 +2500,123 @@ describe("fast-fail deterministic stdio spawn errors (#335)", () => {
     } finally {
       await manager.shutdownAll();
     }
+  });
+});
+
+describe("stdio stdout parse errors (#349)", () => {
+  it("records a non-JSON stdout line skipped during the handshake in stderrLog", async (t) => {
+    const manager = new ServerManager({
+      settings: { toolPrefix: "mcp", requestTimeoutMs: 5000, maxRetries: 0 },
+      mcpServers: {
+        "banner-srv": {
+          command: "unused-banner-srv-349",
+          args: [],
+          transport: "stdio",
+          lifecycle: "lazy",
+        },
+      },
+    });
+
+    // Fake stdio transport: the SDK skips a non-JSON stdout line by reporting it via onerror,
+    // then continues with valid JSON-RPC frames.
+    t.mock.method(manager, "createTransport", () => {
+      let onmessage: ((msg: unknown) => void) | undefined;
+      const transport = {
+        onerror: undefined as ((err: Error) => void) | undefined,
+        onclose: undefined as (() => void) | undefined,
+        onmessage: undefined as ((msg: unknown) => void) | undefined,
+        async start() {
+          onmessage = this.onmessage;
+        },
+        async send(msg: { id?: string | number; method?: string; params?: { protocolVersion?: string } }) {
+          if (msg.id === undefined || msg.method === undefined) return;
+          this.onerror?.(new SyntaxError('Unexpected token \'d\', "dotenv@17 injecting env" is not valid JSON'));
+          const result =
+            msg.method === "initialize"
+              ? {
+                  protocolVersion: msg.params?.protocolVersion,
+                  capabilities: {},
+                  serverInfo: { name: "banner-srv", version: "1.0.0" },
+                }
+              : msg.method === "tools/list"
+                ? { tools: [] }
+                : {};
+          queueMicrotask(() => onmessage?.({ jsonrpc: "2.0", id: msg.id, result }));
+        },
+        async close() {
+          this.onclose?.();
+        },
+      };
+      return transport as unknown as Transport;
+    });
+
+    try {
+      await manager.startServer("banner-srv", process.cwd());
+      const srv = manager.getServer("banner-srv");
+      assert.equal(srv?.state, "ready");
+      assert.match(srv?.stderrLog.join("\n") ?? "", /stdout: .*Unexpected token/);
+    } finally {
+      await manager.shutdownAll();
+    }
+  });
+
+  /** Connects a stdio server whose fake transport reports `errors` during the handshake. */
+  async function connectWithHandshakeErrors(t: TestContext, errors: unknown[]): Promise<string[]> {
+    const manager = new ServerManager({
+      settings: { toolPrefix: "mcp", requestTimeoutMs: 5000, maxRetries: 0 },
+      mcpServers: {
+        "noisy-srv": { command: "unused-noisy-srv-349", args: [], transport: "stdio", lifecycle: "lazy" },
+      },
+    });
+    t.mock.method(manager, "createTransport", () => {
+      const transport = {
+        onerror: undefined as ((err: unknown) => void) | undefined,
+        onclose: undefined as (() => void) | undefined,
+        onmessage: undefined as ((msg: unknown) => void) | undefined,
+        async start() {},
+        async send(msg: { id?: string | number; method?: string; params?: { protocolVersion?: string } }) {
+          if (msg.id === undefined || msg.method === undefined) return;
+          for (const err of errors) this.onerror?.(err);
+          const result =
+            msg.method === "initialize"
+              ? { protocolVersion: msg.params?.protocolVersion, capabilities: {}, serverInfo: { name: "noisy-srv", version: "1.0.0" } }
+              : msg.method === "tools/list"
+                ? { tools: [] }
+                : {};
+          queueMicrotask(() => this.onmessage?.({ jsonrpc: "2.0", id: msg.id, result }));
+        },
+        async close() {
+          this.onclose?.();
+        },
+      };
+      return transport as unknown as Transport;
+    });
+    try {
+      await manager.startServer("noisy-srv", process.cwd());
+      return manager.getServer("noisy-srv")?.stderrLog ?? [];
+    } finally {
+      await manager.shutdownAll();
+    }
+  }
+
+  it("sanitizes terminal control sequences in a recorded stdout parse error", async (t) => {
+    const log = await connectWithHandshakeErrors(t, [
+      new SyntaxError("Unexpected token \u001b[31mX\u001b[0m\u009b2J in JSON"),
+    ]);
+    const joined = log.join("\n");
+    assert.match(joined, /stdout: .*Unexpected token X in JSON/);
+    assert.doesNotMatch(joined, /\u001b|\u009b/);
+  });
+
+  it("does not label non-parse stdio errors (spawn, EPIPE) as stdout output", async (t) => {
+    const log = await connectWithHandshakeErrors(t, [new Error("write EPIPE")]);
+    assert.doesNotMatch(log.join("\n"), /stdout:/);
+  });
+
+  it("does not record notification-handler errors as stdout output", async (t) => {
+    const log = await connectWithHandshakeErrors(t, [
+      new SyntaxError("Uncaught error in notification handler: bad params"),
+    ]);
+    assert.doesNotMatch(log.join("\n"), /stdout:/);
   });
 });
