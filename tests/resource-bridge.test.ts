@@ -944,18 +944,20 @@ it("keeps healthy catalogs when one server fails and notes a capability-less ser
 
     const command = mockExt.commands.get("mcp:resources");
     assert.ok(command, "mcp:resources must be registered");
-    await command.handler("", ctx);
-    assert.match(lastNotification(session).message, /mock — 4 resource\(s\), 1 template\(s\)/);
-    assert.match(lastNotification(session).message, /broken — failed: \[broken\] MCP resource request failed for broken/);
-    assert.match(lastNotification(session).message, /plain — no MCP resources/);
+    await withoutStderr(async () => {
+      await command.handler("", ctx);
+      assert.match(lastNotification(session).message, /mock — 4 resource\(s\), 1 template\(s\)/);
+      assert.match(lastNotification(session).message, /broken — failed: \[broken\] MCP resource request failed for broken/);
+      assert.match(lastNotification(session).message, /plain — no MCP resources/);
 
-    await command.handler("plain", ctx);
-    assert.match(lastNotification(session).message, /plain does not expose MCP resources/);
-    assert.equal(lastNotification(session).type, "info");
+      await command.handler("plain", ctx);
+      assert.match(lastNotification(session).message, /plain does not expose MCP resources/);
+      assert.equal(lastNotification(session).type, "info");
 
-    await command.handler("broken", ctx);
-    assert.match(lastNotification(session).message, /Failed to list resources for broken/);
-    assert.equal(lastNotification(session).type, "error");
+      await command.handler("broken", ctx);
+      assert.match(lastNotification(session).message, /Failed to list resources for broken/);
+      assert.equal(lastNotification(session).type, "error");
+    });
   } finally {
     await stopMockSession(session);
   }
@@ -996,38 +998,50 @@ it("serves /mcp:resources summaries, listings, reads, errors, and tab completion
       ["mock"],
     );
 
-    await command.handler("", ctx);
-    assert.match(lastNotification(session).message, /No connected MCP servers/);
+    await withoutStderr(async () => {
+      await command.handler("", ctx);
+      assert.match(lastNotification(session).message, /No connected MCP servers/);
 
-    await mockExt.tools.get("mcp_connect").execute("", { name: "mock" }, undefined, undefined, ctx);
+      await mockExt.tools.get("mcp_connect").execute("", { name: "mock" }, undefined, undefined, ctx);
 
-    await command.handler("", ctx);
-    assert.match(lastNotification(session).message, /pi-mcp: MCP resources\n {2}mock — 4 resource\(s\), 1 template\(s\)/);
+      await command.handler("", ctx);
+      assert.match(lastNotification(session).message, /pi-mcp: MCP resources\n {2}mock — 4 resource\(s\), 1 template\(s\)/);
 
-    await command.handler("mock", ctx);
-    assert.match(lastNotification(session).message, /mock:\/\/docs\/readme — Mock readme document — text\/markdown/);
-    assert.match(lastNotification(session).message, /mock:\/\/item\/\{id\} — Item by id — application\/json/);
+      await command.handler("mock", ctx);
+      assert.match(lastNotification(session).message, /mock:\/\/docs\/readme — Mock readme document — text\/markdown/);
+      assert.match(lastNotification(session).message, /mock:\/\/item\/\{id\} — Item by id — application\/json/);
 
-    await command.handler("mock mock://docs/readme", ctx);
-    assert.match(lastNotification(session).message, /Hello from the mock resource/);
+      await command.handler("mock mock://docs/readme", ctx);
+      assert.match(lastNotification(session).message, /Hello from the mock resource/);
 
-    await command.handler("mock mock://empty", ctx);
-    assert.match(lastNotification(session).message, /\(empty resource\)/);
+      await command.handler("mock mock://empty", ctx);
+      assert.match(lastNotification(session).message, /\(empty resource\)/);
 
-    await command.handler("mock mock://image", ctx);
-    assert.match(lastNotification(session).message, /\[image image\/png, \d+ base64 chars\]/);
+      await command.handler("mock mock://image", ctx);
+      assert.match(lastNotification(session).message, /\[image image\/png, \d+ base64 chars\]/);
 
-    await command.handler("missing", ctx);
-    assert.match(lastNotification(session).message, /No server named "missing"/);
-    assert.equal(lastNotification(session).type, "error");
+      await command.handler("missing", ctx);
+      assert.match(lastNotification(session).message, /No server named "missing"/);
+      assert.equal(lastNotification(session).type, "error");
 
-    await command.handler("other", ctx);
-    assert.match(lastNotification(session).message, /other is not connected/);
+      await command.handler("other", ctx);
+      assert.match(lastNotification(session).message, /other is not connected/);
 
-    await command.handler("mock mock://nope", ctx);
-    assert.match(lastNotification(session).message, /Failed to read mock:\/\/nope/);
-    assert.equal(lastNotification(session).type, "error");
+      await command.handler("mock mock://nope", ctx);
+      assert.match(lastNotification(session).message, /Failed to read mock:\/\/nope/);
+      assert.equal(lastNotification(session).type, "error");
+    });
   } finally {
     await stopMockSession(session);
   }
 });
+
+async function withoutStderr<T>(run: () => Promise<T>): Promise<T> {
+  const originalError = console.error;
+  console.error = () => {};
+  try {
+    return await run();
+  } finally {
+    console.error = originalError;
+  }
+}
