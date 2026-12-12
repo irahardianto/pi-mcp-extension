@@ -6,6 +6,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.16.14] - 2026-12-12
+
 ### Fixed
 - `/mcp`, `/mcp <name>`, `/mcp:start`, `/mcp:stop`, `/mcp:resources`, and `/mcp:auth` now write sanitized, multi-line-preserving output to `stderr` when no UI is active (`pi -p` / `--mode json`) instead of discarding it, and headless `/mcp:auth` (including `--reset`) immediately reports that interactive authorization requires an interactive Pi session (#351).
 
