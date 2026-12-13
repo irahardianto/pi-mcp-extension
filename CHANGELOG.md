@@ -6,6 +6,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- When a stateful Streamable HTTP server answers HTTP 404 for an expired session, wait for the reconnection and retry the tool or resource request once on the new session, instead of failing it. The wait ends on the caller's abort or request timeout. Stateless 404s are not retried. Shutdown sends a best-effort session DELETE, bounded to one second (#348).
+
 ## [1.16.20] - 2026-12-17
 
 ### Fixed
