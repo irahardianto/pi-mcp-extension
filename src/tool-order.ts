@@ -202,7 +202,10 @@ export function orderPayloadToolEntries(
   isOwned: (name: string) => boolean,
 ): unknown {
   if (!isRecord(payload)) return payload;
+  // WHY: a payload can carry top-level `tools` and mid-conversation `messages` / `input` blocks
+  // at once (OpenAI Completions, Anthropic, Responses), so the nested pass must still run after
+  // the top-level sort instead of returning early (#346).
   const orderedTopLevel = orderDefinitionList(payload["tools"], isOwned);
-  if (orderedTopLevel !== undefined) return { ...payload, tools: orderedTopLevel };
-  return orderNestedPayloadTools(payload, isOwned) ?? payload;
+  const base = orderedTopLevel === undefined ? payload : { ...payload, tools: orderedTopLevel };
+  return orderNestedPayloadTools(base, isOwned) ?? base;
 }

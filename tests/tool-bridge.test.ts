@@ -3507,6 +3507,58 @@ describe("ToolBridge", () => {
     assert.equal(bridge.orderPayloadTools(ordered), ordered, "An ordered pi-messages payload is returned as is");
   });
 
+  it("orders nested mid-conversation tools even when top-level tools were already sorted in the same payload", async () => {
+    const settings = { toolPrefix: "mcp", requestTimeoutMs: 30000, maxRetries: 5 };
+    const bridge = new ToolBridge(settings, {
+      registerTool: () => {},
+      getActiveTools: () => [],
+      setActiveTools: () => {},
+    });
+    await bridge.refreshTools("db", {
+      request: async () => ({
+        tools: [
+          { name: "a_tool", inputSchema: { type: "object" } },
+          { name: "z_tool", inputSchema: { type: "object" } },
+        ],
+      }),
+    } as unknown as Client);
+
+    const payload = {
+      model: "claude-sonnet-4-6",
+      tools: [
+        { name: "mcp_db_z_tool", description: "Z", input_schema: { type: "object" } },
+        { name: "mcp_db_a_tool", description: "A", input_schema: { type: "object" } },
+      ],
+      context: {
+        messages: [
+          {
+            role: "system",
+            content: "base prompt",
+            toolsAdded: [
+              { name: "mcp_db_z_tool", description: "Z", parameters: { type: "object" } },
+              { name: "mcp_db_a_tool", description: "A", parameters: { type: "object" } },
+            ],
+            timestamp: 0,
+          },
+        ],
+      },
+    };
+
+    const ordered = bridge.orderPayloadTools(payload) as typeof payload & {
+      context: { messages: Array<{ toolsAdded: Array<{ name: string }> }> };
+    };
+    assert.deepEqual(
+      ordered.tools.map((tool) => tool.name),
+      ["mcp_db_a_tool", "mcp_db_z_tool"],
+      "Top-level tools are sorted",
+    );
+    assert.deepEqual(
+      ordered.context.messages[0]?.toolsAdded.map((tool) => tool.name),
+      ["mcp_db_a_tool", "mcp_db_z_tool"],
+      "Nested mid-conversation toolsAdded is sorted in the same payload as top-level tools",
+    );
+  });
+
   it("re-orders active owned tools on orderActiveTools without re-activating inactive tools or writing when ordered", async () => {
     const settings = { toolPrefix: "mcp", requestTimeoutMs: 30000, maxRetries: 5 };
     let activeTools: string[] = ["bash"];

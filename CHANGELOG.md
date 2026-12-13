@@ -6,6 +6,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- Tool ordering now also sorts MCP tools in mid-conversation `messages` / `input` blocks in the same provider payload as top-level `tools`, instead of returning early after the top-level sort.
+
 ## [1.16.19] - 2026-12-16
 
 ### Fixed
