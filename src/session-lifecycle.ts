@@ -71,6 +71,11 @@ export interface SessionLifecycleDeps {
   coordinator: ConnectionCoordinator;
   bridge: ToolBridge;
   resources: ResourceBridge;
+  onSessionStart?: (() => void) | undefined;
+}
+
+function isEventObject(event: unknown): event is object {
+  return event !== null && typeof event === "object";
 }
 
 function hasRegisteredServersApi(
@@ -300,6 +305,9 @@ export class SessionLifecycle {
   private appliedChangeCount = 0;
   private reconcileQueue: Promise<void> = Promise.resolve();
   private activeSessionStart: Promise<void> = Promise.resolve();
+  // Remembers the last accepted session_start event object so Pi 1.3.0 RPC's
+  // duplicate rebindSession() delivery collapses into a no-op (#344).
+  private lastSessionStartEvent: object | undefined;
   // Eager servers currently inside a startEagerServers call, so a superseding
   // mcp_servers_change can abort and remove extension servers immediately, and a session
   // transition can stop still-connecting servers without dropping them from config.
@@ -327,7 +335,19 @@ export class SessionLifecycle {
     return withExtensionServers(this.fileProvenance, Object.keys(this.extensionServers));
   }
 
-  async handleSessionStart(ctx: ExtensionContext): Promise<void> {
+  async handleSessionStart(ctx: ExtensionContext, event?: unknown): Promise<void> {
+    // WHY: Pi 1.3.0 RPC calls rebindSession() twice on new_session/switch_session/
+    // fork/clone, emitting the exact same event object reference twice. Joining
+    // activeSessionStart prevents duplicate retries, config-error notices, and
+    // premature resolution on overlapping duplicates without breaking callers that
+    // pass fresh event objects or omit the event (#344).
+    if (isEventObject(event) && event === this.lastSessionStartEvent) {
+      await this.activeSessionStart;
+      return;
+    }
+    this.lastSessionStartEvent = isEventObject(event) ? event : undefined;
+    this.deps.onSessionStart?.();
+
     // WHY: a queued reconcile or earlier startup belongs to the session that started it;
     // marking the session inactive, bumping the epoch, stopping any in-flight eager starts,
     // and draining both the previous startup and reconcileQueue ensures earlier work has
@@ -364,6 +384,7 @@ export class SessionLifecycle {
     // returns while a turn is still mutating state or spawning children. Teardown runs first
     // because it aborts any eager start the in-flight turn is waiting on while keeping
     // configured servers in ServerManager in "stopped" state (removeServers: false).
+    this.lastSessionStartEvent = undefined;
     this.sessionActive = false;
     this.sessionEpoch += 1;
     this.inFlightEager.clear();
