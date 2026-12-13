@@ -10,7 +10,6 @@
 import type {
   ExtensionAPI,
   ExtensionContext,
-  SessionStartEvent,
 } from "@earendil-works/pi-coding-agent";
 import { join } from "node:path";
 import { agentDir } from "./config.js";
@@ -91,6 +90,7 @@ export default async function (
     authorize: (name, ctx, signal, reset) => authorize(name, ctx, signal, reset),
     stopCallbackServer: () => callbackServer.stop(),
   });
+  const seenDiscoveryWarnings = new Set<string>();
   const lifecycle: SessionLifecycle = new SessionLifecycle({
     pi,
     globalConfigPath: paths.globalConfigPath,
@@ -99,6 +99,10 @@ export default async function (
     coordinator,
     bridge,
     resources,
+    onSessionStart: () => {
+      bridge.clearPreTreeSnapshot();
+      seenDiscoveryWarnings.clear();
+    },
   });
 
   manager.setToolRefreshCallback(async (serverName, client, options) => {
@@ -152,7 +156,6 @@ export default async function (
     }
   };
   bridge.setAuthErrorCallback(handleAuthError);
-  const seenDiscoveryWarnings = new Set<string>();
   bridge.setDiscoveryWarningCallback((warning) => {
     if (seenDiscoveryWarnings.has(warning)) return;
     seenDiscoveryWarnings.add(warning);
@@ -171,16 +174,9 @@ export default async function (
   resources.setAuthErrorCallback(handleAuthError);
 
   // ── 3. Session lifecycle ──────────────────────────────────────────────────
-  let previousSessionStartEvent: SessionStartEvent | undefined;
-  pi.on("session_start", (event, ctx: ExtensionContext) => {
-    // WHY: Pi 1.3.0 RPC can emit the same event object twice. Remember it before
-    // dispatch so an overlapping duplicate cannot restart the lifecycle either.
-    if (event === previousSessionStartEvent) return;
-    previousSessionStartEvent = event;
-    bridge.clearPreTreeSnapshot();
-    seenDiscoveryWarnings.clear();
-    return lifecycle.handleSessionStart(ctx);
-  });
+  pi.on("session_start", (event, ctx: ExtensionContext) =>
+    lifecycle.handleSessionStart(ctx, event),
+  );
   // Connect or disconnect MCP servers registered dynamically via pi.registerMcpServer().
   pi.on("mcp_servers_change", (event, ctx: ExtensionContext) =>
     lifecycle.handleServersChange(event, ctx),
@@ -212,7 +208,6 @@ export default async function (
   pi.on("before_provider_request", (event) => bridge.orderPayloadTools(event.payload));
 
   pi.on("session_shutdown", async (event, ctx: ExtensionContext) => {
-    previousSessionStartEvent = undefined;
     const isReload = event?.reason === "reload";
     bridge.clearPreTreeSnapshot();
     bridge.setReloadShutdown(isReload);
