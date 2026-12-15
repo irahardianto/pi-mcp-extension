@@ -453,6 +453,18 @@ describe("collectConfiguredExposures & resolveDiscoveryActivation", () => {
     assert.ok(filtered.filteredWarning);
     assert.equal(filtered.filteredWarning.includes("\u001b"), false);
     assert.match(filtered.filteredWarning, /include ext_evil__31mdocs_\* in --tools/);
+
+    // A server name that sanitizes to empty falls back to "this server" without leaking control chars
+    const emptyName = assessRegisteredServerExposures({
+      serverName: "\u001b[31m",
+      toolPrefix: "mcp",
+      piExposures: new Map([["mcp___31m_search", "deferred"]]),
+      allTools: [reachingCodemode],
+    });
+    assert.equal(emptyName.allIndirectFiltered, true);
+    assert.ok(emptyName.filteredWarning);
+    assert.equal(emptyName.filteredWarning.includes("\u001b"), false);
+    assert.match(emptyName.filteredWarning, /^Indirect MCP tools from this server were filtered out/);
   });
 
   it("reports filtered tools without a session hint when no discovery tool can reach them", () => {
@@ -470,11 +482,24 @@ describe("collectConfiguredExposures & resolveDiscoveryActivation", () => {
   it("formats server filters with the same sanitization and truncation as tool names", () => {
     assert.equal(formatServerToolGlob("ext-bridge", "my-docs"), "ext_bridge_my_docs_*");
     assert.equal(formatServerToolGlob("mcp_", "docs"), "mcp__docs_*");
-    const longServer = "a".repeat(60);
-    const longGlob = formatServerToolGlob("mcp", longServer);
-    assert.equal(longGlob, `mcp_${"a".repeat(51)}*`);
-    assert.ok(buildToolName("mcp", longServer, "search").startsWith(longGlob.slice(0, -1)));
+    for (const len of [50, 51, 52, 60]) {
+      const server = "a".repeat(len);
+      const glob = formatServerToolGlob("mcp", server);
+      const globPrefix = glob.slice(0, -1);
+      assert.ok(buildToolName("mcp", server, "x").startsWith(globPrefix));
+      assert.ok(buildToolName("mcp", server, "very_long_tool_name").startsWith(globPrefix));
+      assert.ok(buildToolName("mcp", server, "x", true).startsWith(globPrefix));
+    }
+    assert.equal(formatServerToolGlob("mcp", "a".repeat(60)), `mcp_${"a".repeat(51)}*`);
+
+    // Secret-like prefixes or server names degrade to generic text, while benign prefixes like
+    // "basic" / "bearer" paired with a normal server name must not form a false cross-boundary match.
     assert.match(formatServerToolFilterHint("mcp", "secret:example"), /include the intended tool names in --tools/);
+    assert.match(formatServerToolFilterHint("mcp", "token\u001b[0m=topsecret"), /include the intended tool names in --tools/);
+    assert.match(formatServerToolFilterHint("token=abc", "docs"), /include the intended tool names in --tools/);
+    assert.match(formatServerToolFilterHint("basic", "analytics"), /include basic_analytics_\* in --tools/);
+    assert.match(formatServerToolFilterHint("bearer", "analytics"), /include bearer_analytics_\* in --tools/);
+    assert.match(formatServerToolFilterHint("mcp", "foo[REDACTED]"), /include mcp_foo_REDACTED__\* in --tools/);
   });
 
   it("keeps an empty registry quiet and still diagnoses a nonempty registry with no discovery tools", () => {

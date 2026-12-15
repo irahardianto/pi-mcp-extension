@@ -15,6 +15,8 @@
  * registering and activating every discovered tool exactly as before (#257).
  */
 
+import { redactSecrets } from "./secret-redaction.js";
+import { sanitizeTerminalText } from "./terminal-text.js";
 import { formatServerToolGlob } from "./tool-names.js";
 import { sanitizeNamespaceText } from "./tool-namespace.js";
 
@@ -245,10 +247,16 @@ export function assessRegisteredServerExposures(
   };
 }
 
+function containsRedactedSecret(raw: string): boolean {
+  const cleaned = sanitizeTerminalText(raw, { maxLength: raw.length }).trim();
+  return redactSecrets(cleaned) !== cleaned;
+}
+
 export function formatServerToolFilterHint(prefix: string, serverName: string): string {
-  // WHY: redact before identifier normalization, which removes credential delimiters.
-  const source = `${prefix} ${serverName}`;
-  const redacted = sanitizeNamespaceText(source, Infinity)?.includes("[REDACTED]");
+  // WHY: check each component separately before identifier normalization removes credential
+  // delimiters; joining them with whitespace would turn `prefix="basic"` + an 8+ char server
+  // name into a false `Basic <token>` match.
+  const redacted = containsRedactedSecret(prefix) || containsRedactedSecret(serverName);
   const tools = redacted ? "the intended tool names" : formatServerToolGlob(prefix, serverName);
   return `include ${tools} in --tools so codemode and tool_search can reach them`;
 }
