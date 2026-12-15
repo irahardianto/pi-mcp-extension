@@ -440,9 +440,13 @@ Details:
   failure. Left alone, `_raiseAuthRequired` invalidates the stale tokens, records and
   throws the `AuthRequiredError`, and the eager-start / coordinator path reports it once.
 - A `tools/list_changed` refresh that fails is a `notify`-level error, except when the
-  refresh was cancelled (abort or `AuthCancelledError`) or the 401/403 was already
-  reported as a re-authorization warning — then it is logged at `info` without a toast, so
-  it never reads as a second, unrelated problem.
+  refresh was superseded by a newer refresh/stop/removal (dropped silently in
+  `ToolBridge.refreshTools()`), cancelled (abort or `AuthCancelledError`), or the 401/403
+  was already reported as a re-authorization warning — then it is logged at `info` without
+  a toast, so it never reads as a second, unrelated problem. Notifications arriving while
+  initial `tools/list` discovery is still running (`state === "starting"`) are coalesced
+  into bounded follow-up passes (`runInitialToolDiscovery()`) before marking the server
+  `ready`.
 - A declined server whose `/mcp:auth` succeeds but whose post-authorization reconnect
   then fails for a non-auth reason (connection refused, timeout) drops the hint: the
   user authorized, and `lastError` now names the new failure.

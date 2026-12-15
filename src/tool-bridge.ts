@@ -319,18 +319,38 @@ export class ToolBridge {
     const { isCurrent, options } = normalizeRefreshArgs(isCurrentOrOptions, maybeOptions);
     const effectiveTimeoutMs = this._recordServerTimeout(serverName, options?.requestTimeoutMs);
     const gen = this._bumpRefreshGeneration(serverName);
+    const isSuperseded = (): boolean => this.refreshGenerations.get(serverName) !== gen || !isCurrent();
+    let authErrorInvoked = false;
 
-    const tools = await discoverServerTools({
-      client,
-      serverName,
-      requestTimeoutMs: effectiveTimeoutMs,
-      signal: options?.signal,
-      onAuthError: (srv, err) => this.onAuthError?.(srv, err),
-    });
+    let tools: Awaited<ReturnType<typeof discoverServerTools>>;
+    try {
+      tools = await discoverServerTools({
+        client,
+        serverName,
+        requestTimeoutMs: effectiveTimeoutMs,
+        signal: options?.signal,
+        // WHY: a refresh that a newer refreshTools(), deactivateServer(), or removeServerTools()
+        // already superseded must not start the auth-error path either (#345).
+        onAuthError: (srv, err) => {
+          const cb = this.onAuthError;
+          if (!cb || isSuperseded()) return undefined;
+          authErrorInvoked = true;
+          return cb(srv, err);
+        },
+      });
+    } catch (err) {
+      // WHY: A failure from a refresh that a newer refreshTools(), deactivateServer(), or
+      // removeServerTools() already superseded must not reach the user as a refresh error;
+      // the newer state is authoritative. When a current 401/403 already invoked `onAuthError`,
+      // that callback tears down the server itself (superseding this refresh), so still rethrow
+      // to preserve caller error semantics and info-level diagnostics (#345).
+      if (!authErrorInvoked && isSuperseded()) return;
+      throw err;
+    }
 
     // WHY: Discard stale tools/list responses if a newer refreshTools(),
     // deactivateServer(), or removeServerTools() occurred while listAllTools() was in flight.
-    if (this.refreshGenerations.get(serverName) !== gen || !isCurrent()) return;
+    if (isSuperseded()) return;
     this._reconcileTools(serverName, tools, client, options);
   }
 
