@@ -6,7 +6,7 @@
  *
  * The only behaviour this module performs is `stripJsonComments` — a single-pass
  * character scan that removes `//` line comments and `/* ... *\/` block comments
- * while leaving the rest of the document byte-equivalent. Comments inside
+ * and skips a leading UTF-8 BOM while preserving other content. Comments inside
  * double-quoted strings are preserved verbatim, so a JSON value such as
  * `"https://example.com/foo"` is never accidentally truncated. Trailing commas
  * (the other common JSONC extension) are **not** handled here — none of the
@@ -103,11 +103,15 @@ function consumeNextChunk(text: string, index: number): ConsumedChunk {
 
 /**
  * Strip `//` line comments and `/* ... *\/` block comments outside of double-quoted
- * JSON strings in a single character-by-character pass.
+ * JSON strings in a single character-by-character pass, skipping a leading UTF-8 BOM.
  *
  * Preserves `\n` and `\r` characters so line numbers in `JSON.parse` error messages
  * remain accurate. Unterminated `/*` block comments are left intact so `JSON.parse`
  * fails with a syntax error rather than silently truncating the document.
+ *
+ * The BOM is removed rather than replaced by whitespace, so a syntax error on the first
+ * line reports its column against the BOM-less text — one less than the character's
+ * column in the file. Line numbers are unaffected. Pi's own `stripBom` does the same.
  *
  * WHY: this module exists so `scripts/ruleset-audit.ts` and `tests/repo-policy.test.ts`
  * can read `.github/rulesets/*.json` with the same JSONC tolerance the runtime uses
@@ -117,7 +121,14 @@ function consumeNextChunk(text: string, index: number): ConsumedChunk {
  */
 export function stripJsonComments(text: string): string {
   let out = "";
-  let index = 0;
+  // WHY: RFC 8259 §8.1 lets a parser ignore one leading BOM, and Windows editors
+  // (Notepad, PowerShell 5 `Set-Content -Encoding UTF8`) write one; JSON.parse does
+  // not, so a BOM-prefixed mcp.json would fail to parse and silently discard every
+  // configured server. Starting the scan after the code unit — instead of slicing or
+  // replacing it — allocates nothing and keeps every `\n` / `\r`, so `JSON.parse`
+  // error line numbers still match the on-disk file. A BOM anywhere else is a real
+  // syntax error and is deliberately left for JSON.parse to report.
+  let index = text.charCodeAt(0) === 0xfeff ? 1 : 0;
 
   while (index < text.length) {
     const consumed = consumeNextChunk(text, index);

@@ -1,13 +1,13 @@
 # Configuration Reference
 
-`pi-mcp-extension` loads server definitions from JSON/JSONC files (`//` line and `/* */` block comments are supported) and from Pi 1.x extensions calling `pi.registerMcpServer()`.
+`pi-mcp-extension` loads server definitions from JSON/JSONC files (a UTF-8 BOM at the start of the file, `//` line and `/* */` block comments are supported) and from Pi 1.x extensions calling `pi.registerMcpServer()`.
 
 ## Config Sources & Precedence
 
 | Priority | Source | Scope & Trust Rules |
 |---|---|---|
 | 1 (Highest) | `<cwd>/.pi/mcp.json` | **Project** — Overrides per server and per explicitly stated `settings` key. Loaded on `session_start` **only when the project is trusted** (`ctx.isProjectTrusted()`); never read at bootstrap or in untrusted projects. |
-| 2 | `<agent dir>/mcp.json` | **Global** — Applies to all projects. Resolves `$PI_CODING_AGENT_DIR` (with `~` expansion) when set, falling back to `~/.pi/agent/mcp.json`. |
+| 2 | `<agent dir>/mcp.json` | **Global** — Applies to all projects. Resolves `$PI_CODING_AGENT_DIR` like Pi's `getAgentDir()` (`~` / `~/` expansion, `file://` URLs, and on Windows `~\` plus `/c/...`, `/mnt/c/...`, `/cygdrive/c/...` drive paths) when set, falling back to `~/.pi/agent/mcp.json`. |
 | 3 | `pi.registerMcpServer()` | **Extension-registered** — Discovered via `pi.getMcpServers()` and updated live on `mcp_servers_change` events when replacing `builtin:mcp`. Any server with the same name in `mcp.json` takes precedence. |
 
 ### Per-Server Error Isolation

@@ -15,6 +15,7 @@ import {
   reportDiagnostic,
   setDebugLog,
   setDiagnosticUi,
+  writeHeadlessCommandOutput,
   type DebugLogFs,
 } from "../src/debug-log.js";
 import {
@@ -1192,6 +1193,56 @@ describe("debug log", () => {
       const file = fake.files.get(join("/logs", DEBUG_LOG_FILE_NAME));
       assert.ok(file, "The event must still reach the log file");
       assert.ok(file.content.includes("starting -> ready"));
+    });
+  });
+
+  describe("writeHeadlessCommandOutput", () => {
+    it("preserves multi-line output beyond 500 characters on stderr when no UI is active", () => {
+      const errors: string[] = [];
+      const original = console.error;
+      console.error = (...args: unknown[]) => {
+        errors.push(args.map(String).join(" "));
+      };
+      const longLine = "a".repeat(600);
+      const multiLine = `MCP: 1/1 servers ready\n  ✓ alpha (ready)\n${longLine}`;
+      try {
+        setDiagnosticUi(null, false);
+        writeHeadlessCommandOutput(multiLine);
+      } finally {
+        console.error = original;
+      }
+      assert.deepEqual(errors, [multiLine]);
+    });
+
+    it("suppresses stderr writes while a UI is active", () => {
+      const errors: string[] = [];
+      const original = console.error;
+      console.error = (...args: unknown[]) => {
+        errors.push(args.map(String).join(" "));
+      };
+      try {
+        setDiagnosticUi({ notify: () => {} }, true);
+        writeHeadlessCommandOutput("MCP: 0/0 servers ready");
+      } finally {
+        console.error = original;
+        setDiagnosticUi(null, false);
+      }
+      assert.deepEqual(errors, []);
+    });
+
+    it("strips ANSI/OSC escape sequences per line without collapsing newlines", () => {
+      const errors: string[] = [];
+      const original = console.error;
+      console.error = (...args: unknown[]) => {
+        errors.push(args.map(String).join(" "));
+      };
+      try {
+        setDiagnosticUi(null, false);
+        writeHeadlessCommandOutput("header \x1b[31mred\x1b[0m\r\n  row \x1b]0;title\x07ok");
+      } finally {
+        console.error = original;
+      }
+      assert.deepEqual(errors, ["header red\n  row ok"]);
     });
   });
 

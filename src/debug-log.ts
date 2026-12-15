@@ -30,6 +30,7 @@ import {
   type DiagnosticLevel,
   type LogFields,
 } from "./debug-log-format.js";
+import { sanitizeTerminalText } from "./terminal-text.js";
 
 export {
   buildLogEntry,
@@ -308,6 +309,24 @@ export function setDiagnosticUi(notifier: DiagnosticNotifier | null, hasUI: bool
 
 export function isUiActive(): boolean {
   return uiActive;
+}
+
+/**
+ * Write slash-command output to stderr when no UI is active.
+ *
+ * Headless `-p` / `--mode json` runs discard `ctx.ui.notify(...)`, so the
+ * command's output would otherwise vanish. Multi-line `\n` formatting is
+ * preserved (unlike `reportDiagnostic`, which collapses line breaks and caps at
+ * 500 chars), while each line is stripped of terminal escape sequences as a
+ * final safety net.
+ */
+export function writeHeadlessCommandOutput(message: string): void {
+  if (uiActive) return;
+  const sanitized = message
+    .split(/\r?\n/)
+    .map((line) => sanitizeTerminalText(line, { maxLength: Number.MAX_SAFE_INTEGER }))
+    .join("\n");
+  console.error(sanitized);
 }
 
 /**

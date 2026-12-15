@@ -303,7 +303,7 @@ it("points a headless authorization failure at /mcp:auth", async () => {
     ));
 
     messages.length = 0;
-    await commands.get("mcp").handler("headless", ctx);
+    await withoutStderr(() => commands.get("mcp").handler("headless", ctx));
     const detail = detailFor(messages, "headless");
     assert.match(detail, /^OAuth: authorization may be required$/m);
     assert.match(detail, /^Hint: run \/mcp:auth headless \(or \/mcp:auth headless --reset if stored credentials expired\)$/m);

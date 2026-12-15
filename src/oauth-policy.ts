@@ -8,11 +8,13 @@
  * separate from lock and filesystem I/O in oauth-provider.ts.
  */
 
+import { z } from "zod";
 import type {
   OAuthClientInformationMixed,
   OAuthClientMetadata,
   OAuthTokens,
 } from "@modelcontextprotocol/sdk/shared/auth.js";
+import { sanitizeLogText } from "./debug-log-format.js";
 import { McpError } from "./errors.js";
 import type {
   StoredClientInfo,
@@ -365,3 +367,88 @@ export function applyStoredStateInvalidation(
   }
   return changedDisk;
 }
+
+// ─── Token-Endpoint Exchange Rejection Helpers ───────────────────────────────
+
+const TokenExchangeErrorSchema = z.object({
+  error: z.enum(["invalid_client", "unauthorized_client", "invalid_grant"]),
+  error_description: z.string().optional(),
+});
+
+export type TokenClientRejectionErrorCode = "invalid_client" | "unauthorized_client";
+
+export type TokenExchangeRejection =
+  | { kind: "client"; errorCode: TokenClientRejectionErrorCode }
+  | { kind: "grant"; errorDescription?: string | undefined };
+
+const MAX_GRANT_ERROR_DESCRIPTION_LENGTH = 200;
+
+/**
+ * Parse a token-endpoint rejection body (`invalid_client`, `unauthorized_client`,
+ * or `invalid_grant`) using strict Zod validation.
+ */
+export function parseTokenExchangeRejection(
+  body: string,
+): TokenExchangeRejection | undefined {
+  try {
+    const parsed = TokenExchangeErrorSchema.safeParse(JSON.parse(body));
+    if (!parsed.success) return undefined;
+    if (parsed.data.error === "invalid_grant") {
+      return {
+        kind: "grant",
+        ...(parsed.data.error_description !== undefined
+          ? { errorDescription: parsed.data.error_description }
+          : {}),
+      };
+    }
+    return { kind: "client", errorCode: parsed.data.error };
+  } catch {
+    // WHY: Malformed or non-JSON token error bodies are handled by the SDK's own
+    // parseErrorResponse; returning undefined lets the caller fall back safely.
+    return undefined;
+  }
+}
+
+/**
+ * Build the actionable `McpError("auth")` surfaced when `/token` rejects client
+ * credentials during authorization-code exchange and triggers `invalidateCredentials("all")`.
+ */
+export function buildTokenClientRejectionError(
+  serverName: string,
+  hasStaticClientId: boolean,
+  errorCode?: TokenClientRejectionErrorCode,
+): McpError {
+  const codeDetail = errorCode ? ` (${errorCode})` : "";
+  if (hasStaticClientId) {
+    return new McpError(
+      `OAuth client credentials for "${serverName}" were rejected by the token endpoint${codeDetail}. Check auth.clientId and auth.clientSecret in mcp.json.`,
+      serverName,
+      "auth",
+    );
+  }
+  return new McpError(
+    `OAuth client registration for "${serverName}" was rejected by the token endpoint${codeDetail} and cleared. Run /mcp:auth ${serverName} to register a new client.`,
+    serverName,
+    "auth",
+  );
+}
+
+/**
+ * Build the actionable `McpError("auth")` surfaced when `/token` rejects an
+ * authorization code with `invalid_grant` and triggers `invalidateCredentials("tokens")`.
+ */
+export function buildTokenGrantRejectionError(
+  serverName: string,
+  errorDescription?: string,
+): McpError {
+  const safeDetail = errorDescription
+    ? sanitizeLogText(errorDescription, MAX_GRANT_ERROR_DESCRIPTION_LENGTH).trim()
+    : "";
+  const detail = safeDetail ? `: ${safeDetail}` : "";
+  return new McpError(
+    `OAuth authorization code exchange for "${serverName}" failed (invalid_grant${detail}). Run /mcp:auth ${serverName} to retry.`,
+    serverName,
+    "auth",
+  );
+}
+

@@ -12,6 +12,8 @@ import {
   buildNewSilentStoredClientInfo,
   buildOAuthClientMetadata,
   buildStaticClientInformation,
+  buildTokenClientRejectionError,
+  buildTokenGrantRejectionError,
   DEFAULT_CALLBACK_PORT,
   DEFAULT_REDIRECT_URL,
   hasRedirectUriMismatch,
@@ -19,6 +21,7 @@ import {
   isPeerRotatedTokens,
   mergeSilentStoredClientInfo,
   numberOrUndefined,
+  parseTokenExchangeRejection,
   redirectUrisOrUndefined,
   resolveProviderRedirectUrl,
   stampStateServerUrl,
@@ -456,4 +459,107 @@ describe("McpOAuthProvider state() guards and CSRF retry preservation", () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("builds actionable McpError('auth') messages for static and DCR client rejections", () => {
+    const staticInvalid = buildTokenClientRejectionError("srv", true, "invalid_client");
+    assert.ok(staticInvalid instanceof McpError);
+    assert.equal(staticInvalid.server, "srv");
+    assert.equal(staticInvalid.code, "auth");
+    assert.equal(
+      staticInvalid.message,
+      'OAuth client credentials for "srv" were rejected by the token endpoint (invalid_client). Check auth.clientId and auth.clientSecret in mcp.json.',
+    );
+
+    const staticUnauth = buildTokenClientRejectionError("srv", true, "unauthorized_client");
+    assert.equal(staticUnauth.code, "auth");
+    assert.match(staticUnauth.message, /\(unauthorized_client\)/);
+
+    const staticUnknown = buildTokenClientRejectionError("srv", true);
+    assert.equal(staticUnknown.code, "auth");
+    assert.equal(
+      staticUnknown.message,
+      'OAuth client credentials for "srv" were rejected by the token endpoint. Check auth.clientId and auth.clientSecret in mcp.json.',
+    );
+
+    const dcrInvalid = buildTokenClientRejectionError("srv", false, "invalid_client");
+    assert.ok(dcrInvalid instanceof McpError);
+    assert.equal(dcrInvalid.server, "srv");
+    assert.equal(dcrInvalid.code, "auth");
+    assert.equal(
+      dcrInvalid.message,
+      'OAuth client registration for "srv" was rejected by the token endpoint (invalid_client) and cleared. Run /mcp:auth srv to register a new client.',
+    );
+
+    const dcrUnauth = buildTokenClientRejectionError("srv", false, "unauthorized_client");
+    assert.equal(dcrUnauth.code, "auth");
+    assert.match(dcrUnauth.message, /\(unauthorized_client\)/);
+
+    const dcrUnknown = buildTokenClientRejectionError("srv", false);
+    assert.equal(dcrUnknown.code, "auth");
+    assert.equal(
+      dcrUnknown.message,
+      'OAuth client registration for "srv" was rejected by the token endpoint and cleared. Run /mcp:auth srv to register a new client.',
+    );
+  });
+
+  it("parses invalid_client, unauthorized_client, and invalid_grant via parseTokenExchangeRejection", () => {
+    assert.deepEqual(
+      parseTokenExchangeRejection(JSON.stringify({ error: "invalid_client", error_description: "ignored" })),
+      { kind: "client", errorCode: "invalid_client" },
+    );
+    assert.deepEqual(
+      parseTokenExchangeRejection(JSON.stringify({ error: "unauthorized_client" })),
+      { kind: "client", errorCode: "unauthorized_client" },
+    );
+    assert.deepEqual(
+      parseTokenExchangeRejection(
+        JSON.stringify({ error: "invalid_grant", error_description: "Authorization code expired" }),
+      ),
+      { kind: "grant", errorDescription: "Authorization code expired" },
+    );
+    assert.deepEqual(
+      parseTokenExchangeRejection(JSON.stringify({ error: "invalid_grant" })),
+      { kind: "grant" },
+    );
+    assert.equal(
+      parseTokenExchangeRejection(JSON.stringify({ error: "invalid_grant", error_description: 123 })),
+      undefined,
+    );
+    assert.equal(parseTokenExchangeRejection(JSON.stringify({ error: 401 })), undefined);
+    assert.equal(parseTokenExchangeRejection(JSON.stringify({ error: "server_error" })), undefined);
+    assert.equal(parseTokenExchangeRejection("not json"), undefined);
+    assert.equal(parseTokenExchangeRejection(""), undefined);
+  });
+
+  it("builds sanitized, secret-redacted McpError('auth') messages for invalid_grant rejections", () => {
+    const withDesc = buildTokenGrantRejectionError("srv", "Authorization code expired");
+    assert.ok(withDesc instanceof McpError);
+    assert.equal(withDesc.server, "srv");
+    assert.equal(withDesc.code, "auth");
+    assert.equal(
+      withDesc.message,
+      'OAuth authorization code exchange for "srv" failed (invalid_grant: Authorization code expired). Run /mcp:auth srv to retry.',
+    );
+
+    const withoutDesc = buildTokenGrantRejectionError("srv");
+    assert.equal(
+      withoutDesc.message,
+      'OAuth authorization code exchange for "srv" failed (invalid_grant). Run /mcp:auth srv to retry.',
+    );
+
+    const blankDesc = buildTokenGrantRejectionError("srv", "   \n\t  ");
+    assert.equal(
+      blankDesc.message,
+      'OAuth authorization code exchange for "srv" failed (invalid_grant). Run /mcp:auth srv to retry.',
+    );
+
+    const dirtyDesc = buildTokenGrantRejectionError(
+      "srv",
+      "\u001b[31mrejected code_verifier=super-secret-verifier-123\u001b[0m",
+    );
+    assert.equal(dirtyDesc.message.includes("\u001b"), false);
+    assert.equal(dirtyDesc.message.includes("super-secret-verifier-123"), false);
+    assert.match(dirtyDesc.message, /invalid_grant: rejected code_verifier=\[REDACTED\]/);
+  });
 });
+

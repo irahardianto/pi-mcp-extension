@@ -6,6 +6,31 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.16.15] - 2026-12-13
+
+### Fixed
+- Ignore consecutive `session_start` deliveries carrying the same event object in Pi 1.3.0 RPC mode, preventing duplicate eager-server start attempts, config-error notifications, and discovery-warning resets (#344). Overlapping duplicates join the in-flight startup, distinct events still run, and shutdown resets the duplicate guard.
+
+## [1.16.14] - 2026-12-13
+
+### Fixed
+- `/mcp`, `/mcp <name>`, `/mcp:start`, `/mcp:stop`, `/mcp:resources`, and `/mcp:auth` now write sanitized, multi-line-preserving output to `stderr` when no UI is active (`pi -p` / `--mode json`) instead of discarding it, and headless `/mcp:auth` (including `--reset`) immediately reports that interactive authorization requires an interactive Pi session (#351).
+
+## [1.16.13] - 2026-12-11
+
+### Fixed
+- `PI_CODING_AGENT_DIR` now resolves like Pi's `getAgentDir()`: `file://` URLs become filesystem paths, and on Windows `~\` and Git Bash / MSYS / Cygwin / WSL drive paths (`/c/...`, `/mnt/c/...`, `/cygdrive/c/...`) are normalized, so `mcp.json`, the debug log, and `mcp-auth/` are read from and written to the right directory (#353).
+
+## [1.16.12] - 2026-12-11
+
+### Fixed
+- Accept a leading UTF-8 byte order mark (BOM) in Windows-saved global and project `mcp.json` files, preserving JSONC comment handling and syntax-error line numbers (#352).
+
+## [1.16.11] - 2026-12-09
+
+### Fixed
+- Surface actionable OAuth error messages when the token endpoint rejects client credentials (`invalid_client` or `unauthorized_client`) or the authorization grant (`invalid_grant`) during authorization-code exchange (#355). Previously, `@modelcontextprotocol/sdk`'s `auth()` caught the error, called `invalidateCredentials("all")` / `invalidateCredentials("tokens")`, and immediately retried `authInternal()` with `authorizationCode` still set—producing cryptic `"Existing OAuth client information is required when exchanging an authorization code"` (DCR) or double-prefixed `pi-mcp: [pi-mcp] No PKCE code verifier found` (static `clientId`) errors while re-fetching and re-saving discovery state, or replaying a rejected authorization code to `/token` on `invalid_grant`. `completeRedirectAuthFlow` now stops that futile retry immediately after credential cleanup completes and throws a clear `McpError("auth")` tailored to static vs. DCR configs (and single-attempt `invalid_grant` errors with sanitized descriptions), `mcp_connect` surfaces an authorization-specific failure message for `McpError("auth")`, and `McpOAuthProvider.codeVerifier()` no longer embeds a redundant `[pi-mcp] ` prefix.
+
 ## [1.16.10] - 2026-12-08
 
 ### Fixed

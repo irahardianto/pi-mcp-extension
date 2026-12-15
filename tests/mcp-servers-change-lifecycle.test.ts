@@ -27,6 +27,7 @@ import { ServerManager } from "../src/server-manager.js";
 import { ToolBridge } from "../src/tool-bridge.js";
 import { ResourceBridge } from "../src/resource-bridge.js";
 import { ConnectionCoordinator } from "../src/connection-coordinator.js";
+import { McpError } from "../src/errors.js";
 import type { ServerConfig } from "../src/config.js";
 import type { ExtensionUIContext, RegisteredMcpServer } from "@earendil-works/pi-coding-agent";
 import { createMockExtension, createMockContext } from "./helpers/mock-extension.js";
@@ -86,6 +87,196 @@ async function createChangeHarness(options?: {
     },
   };
 }
+
+describe("session_start event identity (#344)", () => {
+  for (const scenario of [
+    { name: "skips the same event object twice", events: [0, 0], expectedStarts: 1 },
+    { name: "handles distinct equal-looking events", events: [0, 1], expectedStarts: 2 },
+    { name: "handles the same object again after shutdown", events: [0, 0], shutdown: true, expectedStarts: 2 },
+    { name: "compares only the previous event", events: [0, 1, 0], expectedStarts: 3 },
+    { name: "never skips undefined or null events", events: [2, 2, 3, 3], expectedStarts: 4 },
+    { name: "treats undefined between identical objects as a fresh boundary", events: [0, 2, 0], expectedStarts: 3 },
+  ]) {
+    it(scenario.name, async (t) => {
+      const start = t.mock.method(ServerManager.prototype, "startServer", async () => {
+        throw new McpError("eager start failed", "bad", "connection");
+      });
+      const notifications: string[] = [];
+      const servers = [serverEntry("bad", { exposure: "codemode" })];
+      const harness = await createChangeHarness({
+        servers,
+        hasUI: true,
+        ui: { notify: (message) => { notifications.push(message); } },
+      });
+      const events: unknown[] = [{}, {}, undefined, null];
+      try {
+        for (const [index, eventId] of scenario.events.entries()) {
+          if (scenario.shutdown && index === 1) {
+            await harness.mockExt.events.get("session_shutdown")({}, harness.ctx);
+          }
+          await harness.mockExt.events.get("session_start")(events[eventId], harness.ctx);
+          // A later discovery warning must stay suppressed until a new start event.
+          await harness.emitChange(servers);
+        }
+        assert.equal(start.mock.callCount(), scenario.expectedStarts, "one eager attempt per accepted event");
+        assert.equal(
+          notifications.filter((message) => message.includes("Failed to start bad")).length,
+          scenario.expectedStarts,
+          "one failure notice per accepted event",
+        );
+        assert.equal(
+          notifications.filter((message) => message.includes("neither is active")).length,
+          scenario.expectedStarts,
+          "discovery warnings reset only for an accepted event",
+        );
+      } finally {
+        await harness.cleanup();
+      }
+    });
+  }
+
+  it("joins the in-flight startup when an overlapping duplicate arrives", async (t) => {
+    let release!: () => void;
+    let entered!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    const start = t.mock.method(ServerManager.prototype, "startServer", async () => {
+      entered();
+      await gate;
+      throw new McpError("eager start failed", "bad", "connection");
+    });
+    const notifications: string[] = [];
+    const harness = await createChangeHarness({
+      servers: [serverEntry("bad")],
+      hasUI: true,
+      ui: { notify: (message) => { notifications.push(message); } },
+    });
+    const event = {};
+    const first = harness.mockExt.events.get("session_start")(event, harness.ctx);
+    try {
+      await started;
+      let duplicateSettled = false;
+      const duplicate = Promise.resolve(
+        harness.mockExt.events.get("session_start")(event, harness.ctx),
+      ).then(() => {
+        duplicateSettled = true;
+      });
+      // Give microtasks and macrotasks a chance to flush; duplicate must wait for first.
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      assert.equal(
+        duplicateSettled,
+        false,
+        "an overlapping duplicate must wait for the in-flight session_start instead of resolving early",
+      );
+      release();
+      await Promise.all([first, duplicate]);
+      assert.equal(duplicateSettled, true, "the duplicate resolves once the in-flight startup settles");
+      assert.equal(start.mock.callCount(), 1, "the duplicate must not queue another eager attempt");
+      assert.equal(
+        notifications.filter((message) => message.includes("Failed to start bad")).length,
+        1,
+        "the duplicate must not repeat the failure notice",
+      );
+    } finally {
+      release();
+      await first;
+      await harness.cleanup();
+    }
+  });
+
+  it("does not duplicate malformed config error notifications on repeated session_start events", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-mcp-dedupe-config-err-"));
+    const globalConfigPath = join(dir, "global.json");
+    await writeFile(globalConfigPath, JSON.stringify({ mcpServers: {} }));
+    await mkdir(join(dir, ".pi"), { recursive: true });
+    await writeFile(join(dir, ".pi", "mcp.json"), "{ invalid json");
+
+    const notifications: string[] = [];
+    const mockExt = createMockExtension();
+    const ctx = createMockContext({
+      cwd: dir,
+      hasUI: true,
+      isProjectTrusted: () => true,
+      ui: { notify: (message) => { notifications.push(message); } },
+    });
+    await extension(mockExt.api, { bootstrapCwd: dir, globalConfigPath });
+    try {
+      const sharedEvent = { type: "session_start", reason: "new" };
+      await mockExt.events.get("session_start")(sharedEvent, ctx);
+      await mockExt.events.get("session_start")(sharedEvent, ctx);
+      assert.equal(
+        notifications.filter((message) => message.includes("Config error")).length,
+        1,
+        `repeated session_start must notify config error only once, got: ${JSON.stringify(notifications)}`,
+      );
+
+      await mockExt.events.get("session_start")({ type: "session_start", reason: "new" }, ctx);
+      assert.equal(
+        notifications.filter((message) => message.includes("Config error")).length,
+        2,
+        `a distinct session_start event must still surface config errors, got: ${JSON.stringify(notifications)}`,
+      );
+    } finally {
+      await mockExt.events.get("session_shutdown")({}, ctx);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("SessionLifecycle deduplicates direct handleSessionStart calls and gates onSessionStart", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-mcp-lifecycle-dedupe-"));
+    const globalConfigPath = join(dir, "global.json");
+    await writeFile(globalConfigPath, JSON.stringify({ mcpServers: {} }));
+
+    const mockExt = createMockExtension();
+    const initialState = await loadBootstrapConfigState(mockExt.api, {
+      bootstrapCwd: dir,
+      globalConfigPath,
+    });
+    const manager = new ServerManager(initialState.config);
+    const bridge = new ToolBridge(initialState.config.settings, mockExt.api);
+    const resources = new ResourceBridge();
+    const coordinator: ConnectionCoordinator = new ConnectionCoordinator({
+      manager,
+      bridge,
+      getConfig: () => lifecycle.getConfig(),
+      authorize: async () => {},
+      stopCallbackServer: async () => {},
+    });
+    let onStartCount = 0;
+    const lifecycle: SessionLifecycle = new SessionLifecycle({
+      pi: mockExt.api,
+      globalConfigPath,
+      initialState,
+      manager,
+      coordinator,
+      bridge,
+      resources,
+      onSessionStart: () => {
+        onStartCount += 1;
+      },
+    });
+    const ctx = createMockContext({ cwd: dir, hasUI: false, isProjectTrusted: () => true });
+
+    try {
+      // Omitting event must never be dropped even as the very first call.
+      await lifecycle.handleSessionStart(ctx);
+      await lifecycle.handleSessionStart(ctx, undefined);
+      assert.equal(onStartCount, 2, "undefined events must not deduplicate");
+
+      const sharedEvent = { type: "session_start", reason: "resume" };
+      await lifecycle.handleSessionStart(ctx, sharedEvent);
+      await lifecycle.handleSessionStart(ctx, sharedEvent);
+      assert.equal(onStartCount, 3, "same event object must invoke onSessionStart once");
+
+      await lifecycle.handleSessionShutdown(ctx);
+      await lifecycle.handleSessionStart(ctx, sharedEvent);
+      assert.equal(onStartCount, 4, "shutdown must reset lastSessionStartEvent");
+    } finally {
+      await lifecycle.handleSessionShutdown(ctx);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("mcp_servers_change reconciliation (#216)", () => {
   it("never resurrects a server unregistered by a concurrent change event", async () => {

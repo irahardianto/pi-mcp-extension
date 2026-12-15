@@ -11,7 +11,14 @@ import {
   type ManualAuthChallenge,
   type PendingAuthChallenge,
 } from "./auth-challenge.js";
-import { urlsMatch } from "./oauth-policy.js";
+import {
+  buildTokenClientRejectionError,
+  buildTokenGrantRejectionError,
+  parseTokenExchangeRejection,
+  urlsMatch,
+  type InvalidationScope,
+  type TokenExchangeRejection,
+} from "./oauth-policy.js";
 import { acquireAuthLock, type AuthLockHandle } from "./auth-lock.js";
 import { McpOAuthProvider } from "./oauth-provider.js";
 import { McpError, AuthCancelledError, AuthLockError } from "./errors.js";
@@ -107,6 +114,7 @@ interface ChallengeDiscoveryParams {
 interface RedirectAuthFlowParams {
   serverName: string;
   serverUrl: string;
+  hasStaticClientId: boolean;
   ctx: ExtensionContext;
   authProvider: McpOAuthProvider;
   authChallenge: ManualAuthChallenge;
@@ -115,6 +123,17 @@ interface RedirectAuthFlowParams {
   oauthState: string;
   reopenBrowser: () => Promise<void>;
   onPasteResolved: () => void;
+  assertActive: () => void;
+}
+
+interface ExchangeAuthorizationCodeParams {
+  serverName: string;
+  serverUrl: string;
+  hasStaticClientId: boolean;
+  authProvider: McpOAuthProvider;
+  authChallenge: ManualAuthChallenge;
+  customFetch: typeof fetch | undefined;
+  code: string;
   assertActive: () => void;
 }
 
@@ -482,6 +501,127 @@ async function runInitialSdkAuth(
   }
 }
 
+const MAX_TOKEN_ERROR_BODY_CHARS = 64 * 1024;
+
+function isPostRequest(
+  input: Parameters<typeof fetch>[0],
+  init: RequestInit | undefined,
+): boolean {
+  const method = init?.method ?? (input instanceof Request ? input.method : undefined);
+  return method?.toUpperCase() === "POST";
+}
+
+function replayResponse(response: Response, bodyText: string): Response {
+  const headers = new Headers(response.headers);
+  headers.delete("content-encoding");
+  headers.delete("content-length");
+  return new Response(bodyText, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+/**
+ * Wrap `fetch` during authorization-code exchange so `invalid_client`,
+ * `unauthorized_client`, or `invalid_grant` bodies from `/token` are recorded
+ * before the MCP SDK swallows the error and invokes `invalidateCredentials(...)`.
+ */
+function createTokenExchangeFetch(
+  baseFetch: typeof fetch | undefined,
+  onRejection: (rejection: TokenExchangeRejection) => void,
+): typeof fetch {
+  return async (input, init) => {
+    const response = await (baseFetch ?? globalThis.fetch)(input, init);
+    // WHY: Gate on status >= 400 so 3xx redirects from SDK fetchWithinOrigin(redirect: "manual")
+    // are not consumed before the followed POST /token completes. Read once and reconstruct the
+    // Response instead of calling response.clone().text(), because awaiting one branch of a
+    // tee'd undici stream before the caller drains the other branch deadlocks past highWaterMark.
+    if (response.status >= 400 && isPostRequest(input, init)) {
+      const bodyText = await response.text();
+      if (bodyText.length <= MAX_TOKEN_ERROR_BODY_CHARS) {
+        const rejection = parseTokenExchangeRejection(bodyText);
+        if (rejection) onRejection(rejection);
+      }
+      return replayResponse(response, bodyText);
+    }
+    return response;
+  };
+}
+
+function buildExchangeInvalidationError(
+  scope: InvalidationScope,
+  serverName: string,
+  hasStaticClientId: boolean,
+  rejection: TokenExchangeRejection | undefined,
+): McpError | undefined {
+  if (scope === "all") {
+    const errorCode = rejection?.kind === "client" ? rejection.errorCode : undefined;
+    return buildTokenClientRejectionError(serverName, hasStaticClientId, errorCode);
+  }
+  if (scope === "tokens") {
+    const description = rejection?.kind === "grant" ? rejection.errorDescription : undefined;
+    return buildTokenGrantRejectionError(serverName, description);
+  }
+  return undefined;
+}
+
+/**
+ * Exchange the authorization code for tokens while guarding against the MCP SDK's
+ * retry loop on `InvalidClientError` / `UnauthorizedClientError` (`invalidateCredentials("all")`)
+ * and `InvalidGrantError` (`invalidateCredentials("tokens")`): after cleanup, `auth()`
+ * immediately re-enters `authInternal()` with `authorizationCode` still set—which would
+ * run redundant discovery, re-write discoveryState to disk, replay a dead authorization
+ * code to `/token`, or fail with cryptic missing-client / missing-PKCE errors. Throwing
+ * an actionable `McpError` right after cleanup stops that futile retry and surfaces the cause.
+ */
+async function exchangeAuthorizationCode(
+  params: ExchangeAuthorizationCodeParams,
+): Promise<SdkAuthResult> {
+  const {
+    serverName,
+    serverUrl,
+    hasStaticClientId,
+    authProvider,
+    authChallenge,
+    customFetch,
+    code,
+    assertActive,
+  } = params;
+  let tokenRejection: TokenExchangeRejection | undefined;
+  const exchangeFetch = createTokenExchangeFetch(customFetch, (rejection) => {
+    tokenRejection = rejection;
+  });
+  const hadOwnInvalidate = Object.prototype.hasOwnProperty.call(authProvider, "invalidateCredentials");
+  const previousOwnInvalidate = hadOwnInvalidate ? authProvider.invalidateCredentials : undefined;
+  const originalInvalidate = authProvider.invalidateCredentials.bind(authProvider);
+  authProvider.invalidateCredentials = async (scope) => {
+    await originalInvalidate(scope);
+    const exchangeError = buildExchangeInvalidationError(
+      scope,
+      serverName,
+      hasStaticClientId,
+      tokenRejection,
+    );
+    if (exchangeError) {
+      assertActive();
+      throw exchangeError;
+    }
+  };
+  try {
+    return await auth(
+      authProvider,
+      buildFinishAuthOptions(serverUrl, authChallenge, exchangeFetch, code),
+    );
+  } finally {
+    if (hadOwnInvalidate && previousOwnInvalidate) {
+      authProvider.invalidateCredentials = previousOwnInvalidate;
+    } else {
+      Reflect.deleteProperty(authProvider, "invalidateCredentials");
+    }
+  }
+}
+
 /**
  * Drive the REDIRECT half of the flow: wait for the loopback callback (or a
  * pasted redirect URL), then exchange the authorization code for tokens.
@@ -490,6 +630,7 @@ async function completeRedirectAuthFlow(params: RedirectAuthFlowParams): Promise
   const {
     serverName,
     serverUrl,
+    hasStaticClientId,
     ctx,
     authProvider,
     authChallenge,
@@ -520,10 +661,16 @@ async function completeRedirectAuthFlow(params: RedirectAuthFlowParams): Promise
   );
 
   // 8. Complete the OAuth flow with the authorization code
-  const finishAuthResult = await auth(
+  const finishAuthResult = await exchangeAuthorizationCode({
+    serverName,
+    serverUrl,
+    hasStaticClientId,
     authProvider,
-    buildFinishAuthOptions(serverUrl, authChallenge, customFetch, code),
-  );
+    authChallenge,
+    customFetch,
+    code,
+    assertActive,
+  });
   assertActive();
 
   if (finishAuthResult !== "AUTHORIZED") {
@@ -603,7 +750,8 @@ export async function authorize(
 
     // WHY: In interactive mode, redirectUrl must match the port that the callback server
     // actually bound (which may differ from preferredPort if port fallback was used).
-    const boundRedirectUrl = config.auth?.redirectUrl ?? `http://127.0.0.1:${port}/callback`;
+    const authConfig = config.auth ?? { type: "oauth" as const };
+    const boundRedirectUrl = authConfig.redirectUrl ?? `http://127.0.0.1:${port}/callback`;
 
     const oauthState = generateOAuthState();
     state.oauthState = oauthState;
@@ -659,7 +807,7 @@ export async function authorize(
     });
     assertActive();
     const authChallenge = resolveAuthorizeChallenge({
-      configuredScope: config.auth?.scope,
+      configuredScope: authConfig.scope,
       pending: pendingChallenge,
       discovered: discoveredChallenge,
       storedTokenScope,
@@ -671,7 +819,7 @@ export async function authorize(
       serverName,
       assertActive,
     });
-    authProvider.setFallbackTokenScope(authChallenge.scope ?? config.auth?.scope);
+    authProvider.setFallbackTokenScope(authChallenge.scope ?? authConfig.scope);
 
     const callbackPromise = registerCallbackPromise(callbackServer, oauthState);
     const customFetch = staticHeaders ? createHeadersFetch(staticHeaders) : undefined;
@@ -691,6 +839,7 @@ export async function authorize(
       await completeRedirectAuthFlow({
         serverName,
         serverUrl,
+        hasStaticClientId: Boolean(authConfig.clientId),
         ctx,
         authProvider,
         authChallenge,

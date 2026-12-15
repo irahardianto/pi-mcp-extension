@@ -14,7 +14,8 @@
 
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, posix, win32 } from "node:path";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { callbackServerConfigFromRedirectUrl } from "./callback-url.js";
 import {
@@ -440,18 +441,76 @@ function mergeConfigs(
 }
 
 /**
- * Pi's agent directory, resolved the way Pi resolves it (`getAgentDir()` in
- * @earendil-works/pi-coding-agent): $PI_CODING_AGENT_DIR when set (tilde expanded), else
- * ~/.pi/agent. Pi profiles and alternative agent dirs only work through that variable.
+ * Pi's agent directory, resolved the way Pi 1.3.0 resolves it (`getAgentDir()` in
+ * `@earendil-works/pi-coding-agent`): `$PI_CODING_AGENT_DIR` when non-empty (expanding `~` / `~/`
+ * everywhere, `~\` and Git Bash / MSYS / Cygwin / WSL drive paths on `win32`, and `file://` URLs
+ * via `fileURLToPath`), else `~/.pi/agent`. Pi profiles and alternative agent dirs only work
+ * through that variable.
  */
 export function agentDir(env: NodeJS.ProcessEnv = process.env): string {
   const fromEnv = env.PI_CODING_AGENT_DIR;
-  if (fromEnv && fromEnv.length > 0) {
-    if (fromEnv === "~") return homedir();
-    if (fromEnv.startsWith("~/")) return join(homedir(), fromEnv.slice(2));
-    return fromEnv;
-  }
+  if (fromEnv && fromEnv.length > 0) return resolveAgentEnvDir(fromEnv);
   return join(homedir(), ".pi", "agent");
+}
+
+const WIN32_SHELL_DRIVE_PATH = /^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i;
+
+/**
+ * Mirrors Pi 1.3.0's `normalizeWindowsShellPath()`: converts Git Bash, MSYS, Cygwin, and WSL
+ * drive paths (`/c/...`, `/mnt/c/...`, `/cygdrive/c/...`) to native `C:\...` paths while leaving
+ * UNC (`//...`), non-drive POSIX paths, and mixed backslash paths untouched.
+ */
+function normalizeWindowsShellPath(filePath: string): string {
+  if (!filePath.startsWith("/") || filePath.startsWith("//") || filePath.includes("\\")) {
+    return filePath;
+  }
+  const match = WIN32_SHELL_DRIVE_PATH.exec(filePath);
+  if (match === null) return filePath;
+  const [, letter = "", rest] = match;
+  const suffix = rest === undefined ? "" : rest.replaceAll("/", "\\");
+  return `${letter.toUpperCase()}:\\${suffix}`;
+}
+
+/**
+ * Converts `file://` URLs with `fileURLToPath`, honoring the target platform's path semantics.
+ * Unlike Pi's `normalizePath()`, a malformed or platform-incompatible `file://` value is kept
+ * verbatim so a bad environment variable never crashes extension bootstrap.
+ */
+function fileUrlToPath(value: string, isWin32: boolean): string {
+  if (!value.startsWith("file://")) return value;
+  try {
+    return fileURLToPath(value, { windows: isWin32 });
+  } catch {
+    // WHY: deliberate defensive fallback beyond Pi's `normalizePath()` — a malformed or
+    // platform-incompatible `file://` value must not crash extension bootstrap.
+    return value;
+  }
+}
+
+/**
+ * Resolves a raw `PI_CODING_AGENT_DIR` value the way Pi 1.3.0's `getAgentDir()` does:
+ * - On `win32`, converts Git Bash / MSYS / Cygwin / WSL drive paths (`/c/...`, `/mnt/c/...`,
+ *   `/cygdrive/c/...`) to `C:\...` and expands `~\` against the home directory.
+ * - On every platform, expands `~` and `~/` against the home directory and converts `file://`
+ *   URLs with `fileURLToPath` (keeping malformed URLs verbatim so bootstrap never throws).
+ *
+ * `platform` and `homeDir` are injectable so Linux, macOS, and Windows CI can deterministically
+ * exercise every platform branch without platform skips.
+ */
+export function resolveAgentEnvDir(
+  envDir: string,
+  platform: NodeJS.Platform = process.platform,
+  homeDir: string = homedir(),
+): string {
+  const isWin32 = platform === "win32";
+  const normalized = isWin32 ? normalizeWindowsShellPath(envDir) : envDir;
+  if (normalized === "~") return homeDir;
+  const isTildeSubpath = normalized.startsWith("~/") || (isWin32 && normalized.startsWith("~\\"));
+  if (isTildeSubpath) {
+    const pathJoin = isWin32 ? win32.join : posix.join;
+    return pathJoin(homeDir, normalized.slice(2));
+  }
+  return fileUrlToPath(normalized, isWin32);
 }
 
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
