@@ -218,6 +218,12 @@ export interface RunInitialToolDiscoveryOptions {
   /** Read and atomically clear the server's `pendingToolRefresh` flag. */
   consumePending: () => boolean;
   /**
+   * Invoked after each refresh pass resolves cleanly, before checking whether a coalesced
+   * notification requires another pass. Lets callers track that tools were registered if a
+   * later pass fails (#345).
+   */
+  onPassComplete?: () => void;
+  /**
    * Invoked synchronously once initial discovery finishes with no pending refresh
    * (or hits the pass limit), closing any microtask gap before transitioning to `"ready"`.
    */
@@ -230,18 +236,24 @@ export interface RunInitialToolDiscoveryOptions {
  * Bounded so a server emitting `list_changed` on every `tools/list` cannot livelock connect (#345).
  */
 export async function runInitialToolDiscovery(options: RunInitialToolDiscoveryOptions): Promise<void> {
-  const { serverName, signal, runRefresh, consumePending, onSettled } = options;
+  const { serverName, signal, runRefresh, consumePending, onPassComplete, onSettled } = options;
+  const settle = (): void => {
+    onSettled?.();
+    if (signal.aborted) throw new AuthCancelledError(serverName);
+  };
   for (let pass = 0; pass < MAX_STARTUP_TOOL_REFRESHES; pass++) {
+    if (signal.aborted) throw new AuthCancelledError(serverName);
     consumePending();
     const pending = runRefresh();
     if (!pending) {
-      if (!signal.aborted) onSettled?.();
+      settle();
       return;
     }
     await pending;
-    if (signal.aborted) return;
+    if (signal.aborted) throw new AuthCancelledError(serverName);
+    onPassComplete?.();
     if (!consumePending()) {
-      onSettled?.();
+      settle();
       return;
     }
   }
@@ -252,6 +264,6 @@ export async function runInitialToolDiscovery(options: RunInitialToolDiscoveryOp
     message: `Initial tool discovery for ${serverName} reached the ${MAX_STARTUP_TOOL_REFRESHES}-pass refresh limit while notifications/tools/list_changed kept arriving`,
     fields: { maxPasses: MAX_STARTUP_TOOL_REFRESHES },
   });
-  onSettled?.();
+  settle();
 }
 

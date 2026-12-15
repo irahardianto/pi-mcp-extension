@@ -3072,33 +3072,366 @@ describe("notifications/tools/list_changed startup coalescing and superseded ref
     });
     assert.equal(settled, 1);
 
-    // No refresh callback, already aborted -> does not settle.
+    // Pre-aborted signal -> rejects with AuthCancelledError without invoking runRefresh or onSettled.
     const preAborted = new AbortController();
     preAborted.abort();
-    await runInitialToolDiscovery({
-      serverName: "srv",
-      signal: preAborted.signal,
-      runRefresh: () => undefined,
-      consumePending: () => false,
-      onSettled: () => { settled++; },
-    });
+    let preAbortedRuns = 0;
+    await assert.rejects(
+      () =>
+        runInitialToolDiscovery({
+          serverName: "srv",
+          signal: preAborted.signal,
+          runRefresh: async () => {
+            preAbortedRuns++;
+          },
+          consumePending: () => false,
+          onSettled: () => { settled++; },
+        }),
+      (err: unknown) => err instanceof AuthCancelledError,
+    );
+    assert.equal(preAbortedRuns, 0);
     assert.equal(settled, 1);
 
-    // Aborted while pass 0 is in flight -> returns without calling onSettled or looping.
+    // Aborted while pass 0 is in flight -> rejects with AuthCancelledError without settling or looping.
     const midAbort = new AbortController();
     let passes = 0;
-    await runInitialToolDiscovery({
-      serverName: "srv",
-      signal: midAbort.signal,
-      runRefresh: async () => {
-        passes++;
-        midAbort.abort();
-      },
-      consumePending: () => true,
-      onSettled: () => { settled++; },
-    });
+    let completed = 0;
+    await assert.rejects(
+      () =>
+        runInitialToolDiscovery({
+          serverName: "srv",
+          signal: midAbort.signal,
+          runRefresh: async () => {
+            passes++;
+            midAbort.abort();
+          },
+          consumePending: () => true,
+          onPassComplete: () => { completed++; },
+          onSettled: () => { settled++; },
+        }),
+      (err: unknown) => err instanceof AuthCancelledError,
+    );
     assert.equal(passes, 1);
+    assert.equal(completed, 0);
     assert.equal(settled, 1);
+
+    // Aborted synchronously inside onSettled -> still rejects with AuthCancelledError.
+    const settleAbort = new AbortController();
+    await assert.rejects(
+      () =>
+        runInitialToolDiscovery({
+          serverName: "srv",
+          signal: settleAbort.signal,
+          runRefresh: async () => undefined,
+          consumePending: () => false,
+          onSettled: () => { settleAbort.abort(); },
+        }),
+      (err: unknown) => err instanceof AuthCancelledError,
+    );
+  });
+
+  it("deactivates pass-0 tools when a coalesced startup follow-up pass fails terminally or requires auth (#345)", async (t) => {
+    const { mkdtemp, rm } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const authDir = await mkdtemp(join(tmpdir(), "pi-mcp-pass1-fail-"));
+
+    try {
+      for (const scenario of [
+        {
+          label: "protocol error",
+          auth: undefined,
+          pass1Error: [-32000, "Injected pass-1 protocol failure"] as const,
+          assertError: (err: unknown) => err instanceof McpError && /Injected pass-1/.test(err.message),
+        },
+        {
+          label: "oauth 401",
+          auth: { type: "oauth" as const, clientId: "cid" },
+          pass1Error: [-32000, "HTTP 401 Unauthorized on pass 1"] as const,
+          assertError: (err: unknown) => err instanceof AuthRequiredError,
+        },
+      ]) {
+        const settings = { toolPrefix: "mcp", requestTimeoutMs: 5000, maxRetries: 0 };
+        const manager = new ServerManager(
+          {
+            settings,
+            mcpServers: {
+              srv: {
+                transport: "streamable-http",
+                url: "http://127.0.0.1:1/mcp",
+                args: [],
+                lifecycle: "lazy",
+                ...(scenario.auth ? { auth: scenario.auth } : {}),
+              },
+            },
+          },
+          authDir,
+        );
+        const mockPi = makeMockPi();
+        const bridge = new ToolBridge(settings, mockPi);
+        let stoppedCalls = 0;
+        manager.setServerStoppedCallback((name) => {
+          stoppedCalls++;
+          bridge.deactivateServer(name);
+        });
+        manager.setToolRefreshCallback(async (name, client, options) => {
+          await bridge.refreshTools(
+            name,
+            client,
+            () => {
+              const current = manager.getServer(name);
+              return current?.client === client && current.state !== "stopped";
+            },
+            options,
+          );
+        });
+
+        let listCalls = 0;
+        t.mock.method(manager, "createTransport", () => {
+          const { transport } = createInMemoryMcpTransport((_params, { reply, replyError, notifyToolsChanged }) => {
+            listCalls++;
+            if (listCalls === 1) {
+              queueMicrotask(() => {
+                notifyToolsChanged();
+                reply({ tools: [{ name: "pass0_tool", inputSchema: { type: "object" } }] });
+              });
+              return;
+            }
+            queueMicrotask(() => {
+              replyError(scenario.pass1Error[0], scenario.pass1Error[1]);
+            });
+          });
+          return transport;
+        });
+
+        try {
+          await assert.rejects(() => manager.startServer("srv", process.cwd()), scenario.assertError);
+          assert.equal(listCalls, 2, `${scenario.label}: expected pass 0 + pass 1`);
+          assert.equal(manager.getServer("srv")?.state, "stopped", scenario.label);
+          assert.equal(manager.getServer("srv")?.client, null, scenario.label);
+          assert.equal(stoppedCalls, 1, `${scenario.label}: must notify onServerStopped once`);
+          assert.equal(bridge.isServerActive("srv"), false, `${scenario.label}: bridge must deactivate pass-0 tools`);
+          assert.deepEqual(mockPi.getActiveTools(), [], `${scenario.label}: pass-0 direct tools must not leak`);
+          assert.equal(
+            mockPi.tools.filter((tool) => tool.name === "mcp_srv_pass0_tool").at(-1)?.["exposure"],
+            "hidden",
+            `${scenario.label}: pass-0 tool must be hidden`,
+          );
+        } finally {
+          await manager.shutdownAll();
+        }
+      }
+    } finally {
+      await rm(authDir, { recursive: true, force: true });
+    }
+  });
+
+  it("deactivates pass-0 tools before retry backoff when a coalesced startup pass times out and reconciles cleanly on retry (#345)", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const settings = { toolPrefix: "mcp", requestTimeoutMs: 5000, maxRetries: 1 };
+    const manager = new ServerManager({
+      settings,
+      mcpServers: {
+        srv: {
+          transport: "streamable-http",
+          url: "http://127.0.0.1:1/mcp",
+          args: [],
+          lifecycle: "lazy",
+        },
+      },
+    });
+    const mockPi = makeMockPi();
+    const bridge = new ToolBridge(settings, mockPi);
+    let stoppedCalls = 0;
+    manager.setServerStoppedCallback((name) => {
+      stoppedCalls++;
+      bridge.deactivateServer(name);
+    });
+    manager.setToolRefreshCallback(async (name, client, options) => {
+      await bridge.refreshTools(
+        name,
+        client,
+        () => {
+          const current = manager.getServer(name);
+          return current?.client === client && current.state !== "stopped";
+        },
+        options,
+      );
+    });
+
+    let attempts = 0;
+    let listCalls = 0;
+    t.mock.method(manager, "createTransport", () => {
+      attempts++;
+      const currentAttempt = attempts;
+      const { transport } = createInMemoryMcpTransport((_params, { reply, replyError, notifyToolsChanged }) => {
+        listCalls++;
+        if (currentAttempt === 1 && listCalls === 1) {
+          queueMicrotask(() => {
+            notifyToolsChanged();
+            reply({ tools: [{ name: "pass0_stale", inputSchema: { type: "object" } }] });
+          });
+          return;
+        }
+        if (currentAttempt === 1 && listCalls === 2) {
+          // SDK RequestTimeout (-32001) classifies as retryable timeout.
+          queueMicrotask(() => {
+            replyError(-32001, "Request timed out on startup pass 1");
+          });
+          return;
+        }
+        queueMicrotask(() => {
+          reply({
+            tools: [
+              { name: "pass0_stale", inputSchema: { type: "object" } },
+              { name: "retry_fresh", inputSchema: { type: "object" } },
+            ],
+          });
+        });
+      });
+      return transport;
+    });
+
+    try {
+      const startPromise = manager.startServer("srv", process.cwd());
+      for (let i = 0; i < 40 && !manager.getServer("srv")?.retryTimer; i++) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      assert.ok(manager.getServer("srv")?.retryTimer, "expected server to enter retry backoff");
+      assert.equal(stoppedCalls, 1, "pass-0 tools must be deactivated before retry backoff");
+      assert.equal(bridge.isServerActive("srv"), false, "bridge must not stay active during retry backoff");
+      assert.deepEqual(mockPi.getActiveTools(), [], "no pass-0 tools may remain active during retry backoff");
+
+      // Advance retry timer and verify attempt 2 reconciles as a clean initial connect.
+      t.mock.timers.tick(1000);
+      await startPromise;
+      assert.equal(attempts, 2);
+      assert.equal(listCalls, 3);
+      assert.equal(manager.getServer("srv")?.state, "ready");
+      assert.equal(bridge.isServerActive("srv"), true);
+      assert.deepEqual(mockPi.getActiveTools(), ["mcp_srv_pass0_stale", "mcp_srv_retry_fresh"]);
+    } finally {
+      await manager.shutdownAll();
+    }
+  });
+
+  it("does not double-fire onServerStopped when stopServer() interrupts a coalesced startup pass (#345)", async (t) => {
+    const settings = { toolPrefix: "mcp", requestTimeoutMs: 5000, maxRetries: 0 };
+    const manager = new ServerManager({
+      settings,
+      mcpServers: {
+        srv: {
+          transport: "streamable-http",
+          url: "http://127.0.0.1:1/mcp",
+          args: [],
+          lifecycle: "lazy",
+        },
+      },
+    });
+    const mockPi = makeMockPi();
+    const bridge = new ToolBridge(settings, mockPi);
+    let stoppedCalls = 0;
+    manager.setServerStoppedCallback((name) => {
+      stoppedCalls++;
+      bridge.deactivateServer(name);
+    });
+    manager.setToolRefreshCallback(async (name, client, options) => {
+      await bridge.refreshTools(
+        name,
+        client,
+        () => {
+          const current = manager.getServer(name);
+          return current?.client === client && current.state !== "stopped";
+        },
+        options,
+      );
+    });
+
+    let listCalls = 0;
+    let pass1Started!: () => void;
+    const pass1InFlight = new Promise<void>((resolve) => { pass1Started = resolve; });
+    t.mock.method(manager, "createTransport", () => {
+      const { transport } = createInMemoryMcpTransport((_params, { reply, notifyToolsChanged }) => {
+        listCalls++;
+        if (listCalls === 1) {
+          queueMicrotask(() => {
+            notifyToolsChanged();
+            reply({ tools: [{ name: "pass0_tool", inputSchema: { type: "object" } }] });
+          });
+          return;
+        }
+        // Stall pass 1 so stopServer() interrupts it while in flight.
+        pass1Started();
+      });
+      return transport;
+    });
+
+    try {
+      const startPromise = manager.startServer("srv", process.cwd());
+      await pass1InFlight;
+      await manager.stopServer("srv");
+      await assert.rejects(() => startPromise, (err: unknown) => err instanceof AuthCancelledError);
+      assert.equal(stoppedCalls, 1, "onServerStopped must fire once on explicit stopServer");
+      assert.equal(bridge.isServerActive("srv"), false);
+      assert.deepEqual(mockPi.getActiveTools(), []);
+    } finally {
+      await manager.shutdownAll();
+    }
+  });
+
+  it("coalesces notifications/tools/list_changed arriving right after initialize without an extra tools/list pass (#345)", async (t) => {
+    const settings = { toolPrefix: "mcp", requestTimeoutMs: 5000, maxRetries: 0 };
+    const manager = new ServerManager({
+      settings,
+      mcpServers: {
+        srv: {
+          transport: "streamable-http",
+          url: "http://127.0.0.1:1/mcp",
+          args: [],
+          lifecycle: "lazy",
+        },
+      },
+    });
+    const mockPi = makeMockPi();
+    const bridge = new ToolBridge(settings, mockPi);
+    manager.setToolRefreshCallback(async (name, client, options) => {
+      await bridge.refreshTools(
+        name,
+        client,
+        () => {
+          const current = manager.getServer(name);
+          return current?.client === client && current.state !== "stopped";
+        },
+        options,
+      );
+    });
+
+    let listCalls = 0;
+    t.mock.method(manager, "createTransport", () => {
+      const created = createInMemoryMcpTransport((_params, { reply }) => {
+        listCalls++;
+        queueMicrotask(() => {
+          reply({ tools: [{ name: "post_init_tool", inputSchema: { type: "object" } }] });
+        });
+      });
+      const origSend = created.transport.send.bind(created.transport);
+      created.transport.send = async (message) => {
+        await origSend(message);
+        const msg = message as { method?: string };
+        if (msg.method === "notifications/initialized") {
+          // Server notifies immediately after handshake, before pass 0 sends tools/list.
+          created.notifyToolsChanged();
+        }
+      };
+      return created.transport;
+    });
+
+    try {
+      await manager.startServer("srv", process.cwd());
+      assert.equal(manager.getServer("srv")?.state, "ready");
+      assert.equal(listCalls, 1, "pass 0 clears pre-discovery pendingToolRefresh before fetching");
+      assert.deepEqual(mockPi.getActiveTools(), ["mcp_srv_post_init_tool"]);
+    } finally {
+      await manager.shutdownAll();
+    }
   });
 });
-

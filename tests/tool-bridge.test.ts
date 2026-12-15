@@ -6106,5 +6106,32 @@ describe("refreshTools superseded failures", () => {
       /onAuthError boom/,
     );
   });
-});
 
+  it("suppresses a superseded 401 rejection even when no onAuthError callback is registered", async () => {
+    const mockPi = {
+      registerTool: () => undefined,
+      getActiveTools: () => [] as string[],
+      setActiveTools: () => undefined,
+    };
+    const bridge = new ToolBridge(BRIDGE_SETTINGS, mockPi);
+    // Throw an AuthRequiredError while this refresh is still current, then supersede it
+    // right after `discoverServerTools` awaits `onAuthError` (when `rethrowToolDiscoveryError`
+    // formats `err.message`). Because no callback was installed, `authErrorInvoked` must
+    // remain false so the superseded failure is dropped rather than rethrown.
+    const err = new AuthRequiredError("srv", "initial");
+    Object.defineProperty(err, "message", {
+      configurable: true,
+      get() {
+        bridge.deactivateServer("srv");
+        return "401 superseded after onAuthError check";
+      },
+    });
+    const client = {
+      request: async () => {
+        throw err;
+      },
+    } as unknown as Client;
+
+    await assert.doesNotReject(bridge.refreshTools("srv", client));
+  });
+});

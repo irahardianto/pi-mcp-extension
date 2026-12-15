@@ -127,6 +127,7 @@ interface HandshakeParams {
   timeoutMs: number;
   signal: AbortSignal;
   currentCwd: string;
+  onToolsDiscovered: () => void;
 }
 
 interface ConnectFailureContext {
@@ -136,6 +137,7 @@ interface ConnectFailureContext {
   cwd: string;
   signal: AbortSignal;
   corruptStateRecovered: boolean;
+  discoveredTools: boolean;
   err: unknown;
 }
 
@@ -618,7 +620,7 @@ export class ServerManager {
   }
 
   private async _handshakeAndDiscover(params: HandshakeParams): Promise<void> {
-    const { server, client, transport, timeoutMs, signal, currentCwd } = params;
+    const { server, client, transport, timeoutMs, signal, currentCwd, onToolsDiscovered } = params;
     await connectClientWithTimeout({
       client,
       transport,
@@ -626,7 +628,6 @@ export class ServerManager {
       signal,
       serverName: server.name,
     });
-    if (signal.aborted) throw new AuthCancelledError(server.name);
     if (transport instanceof StdioClientTransport && !server.childPid) {
       server.childPid = transport.pid;
     }
@@ -637,9 +638,9 @@ export class ServerManager {
       runRefresh: () =>
         this.onToolRefresh?.(server.name, client, { requestTimeoutMs: timeoutMs, signal }),
       consumePending: () => this._consumePendingToolRefresh(server),
+      onPassComplete: onToolsDiscovered,
       onSettled: () => this._markServerReady(server),
     });
-    if (signal.aborted) throw new AuthCancelledError(server.name);
     if (server.cwd && server.cwd !== currentCwd) {
       void client.sendRootsListChanged().catch(() => {
         // WHY: Best-effort notification if cwd was updated while handshake was in flight.
@@ -771,10 +772,15 @@ export class ServerManager {
   }
 
   private async _cleanupFailedConnect(
-    server: ManagedServer,
-    client: Client,
-    transport: Transport,
+    context: Pick<ConnectFailureContext, "server" | "client" | "transport" | "discoveredTools">,
   ): Promise<void> {
+    const { server, client, transport, discoveredTools } = context;
+    if (discoveredTools && server.client === client) {
+      // WHY: Pass 0 of multi-pass initial discovery already registered and activated tools on
+      // ToolBridge; if a coalesced follow-up pass fails (or schedules a retry), deactivate them
+      // immediately so they never remain active against the closed client (#345).
+      this.onServerStopped?.(server.name);
+    }
     const pid = resolveTransportPid(server.childPid, transport);
     server.childPid = null;
     await Promise.allSettled([
@@ -840,8 +846,19 @@ export class ServerManager {
     const client = this._createClient(server, cwd, signal);
     server.client = client;
 
+    let discoveredTools = false;
     try {
-      await this._handshakeAndDiscover({ server, client, transport, timeoutMs, signal, currentCwd });
+      await this._handshakeAndDiscover({
+        server,
+        client,
+        transport,
+        timeoutMs,
+        signal,
+        currentCwd,
+        onToolsDiscovered: () => {
+          discoveredTools = true;
+        },
+      });
       this._startHealthCheck(server, timeoutMs, signal, cwd);
       this._wireDisconnectRecovery(server, client, signal, cwd);
     } catch (err) {
@@ -852,14 +869,15 @@ export class ServerManager {
         cwd,
         signal,
         corruptStateRecovered,
+        discoveredTools,
         err,
       });
     }
   }
 
   private async _handleConnectFailure(context: ConnectFailureContext): Promise<void> {
-    const { server, client, transport, signal, corruptStateRecovered, err } = context;
-    await this._cleanupFailedConnect(server, client, transport);
+    const { server, signal, corruptStateRecovered, err } = context;
+    await this._cleanupFailedConnect(context);
 
     const action = classifyConnectFailure({
       error: err,

@@ -332,9 +332,10 @@ export class ToolBridge {
         // WHY: a refresh that a newer refreshTools(), deactivateServer(), or removeServerTools()
         // already superseded must not start the auth-error path either (#345).
         onAuthError: (srv, err) => {
-          if (isSuperseded()) return undefined;
+          const cb = this.onAuthError;
+          if (!cb || isSuperseded()) return undefined;
           authErrorInvoked = true;
-          return this.onAuthError?.(srv, err);
+          return cb(srv, err);
         },
       });
     } catch (err) {
