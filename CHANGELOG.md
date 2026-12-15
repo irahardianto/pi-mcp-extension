@@ -6,6 +6,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.16.16] - 2026-12-15
+
 ### Fixed
 - Preserve `notifications/tools/list_changed` arriving during initial `tools/list` discovery (both single-page and paginated) by coalescing and re-fetching up to 5 passes before marking the server ready, and suppress stale failures and `401`/`403` auth-error callbacks from `tools/list` refreshes already superseded by a newer refresh, stop, removal, or client replacement (#345).
 
