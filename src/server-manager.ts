@@ -48,6 +48,7 @@ import {
   startHealthCheck,
   type FormattedServerLog,
 } from "./mcp-client.js";
+import { runInitialToolDiscovery } from "./tool-discovery.js";
 
 /**
  * Strip carriage returns, ANSI CSI/OSC/DCS/PM/APC escape sequences, and C0/C1
@@ -94,6 +95,8 @@ export interface ManagedServer {
   stateSince?: number | undefined;
   /** Latest captured OAuth 401/403 WWW-Authenticate challenge for interactive step-up. */
   pendingAuthChallenge?: PendingAuthChallenge | undefined;
+  /** Whether notifications/tools/list_changed arrived while initial discovery was running (#345). */
+  pendingToolRefresh?: boolean;
 }
 
 /** Called after tool list is refreshed for a server (e.g. on list_changed notification). */
@@ -537,7 +540,8 @@ export class ServerManager {
   }
 
   /**
-   * Re-discover tools after a `notifications/tools/list_changed` from a ready server.
+   * Re-discover tools after a `notifications/tools/list_changed` from a ready server,
+   * or coalesce notifications arriving during initial discovery (`state === "starting"`).
    *
    * Extracted from the notification handler so the handler registration stays a single
    * guarded call.
@@ -548,7 +552,13 @@ export class ServerManager {
     signal: AbortSignal,
   ): Promise<void> {
     const onToolRefresh = this.onToolRefresh;
-    if (signal.aborted || !onToolRefresh || server.state !== "ready" || server.client !== client) {
+    if (signal.aborted || !onToolRefresh || server.client !== client) {
+      return;
+    }
+    if (server.state !== "ready") {
+      // WHY: initial tools/list runs before the server transitions to "ready"; coalesce
+      // notifications in that window so runInitialToolDiscovery re-fetches the updated catalog (#345).
+      server.pendingToolRefresh ||= server.state === "starting";
       return;
     }
     try {
@@ -591,6 +601,22 @@ export class ServerManager {
     this.onResourceListChanged?.(server.name);
   }
 
+  private _consumePendingToolRefresh(server: ManagedServer): boolean {
+    const pending = server.pendingToolRefresh === true;
+    server.pendingToolRefresh = false;
+    return pending;
+  }
+
+  private _markServerReady(server: ManagedServer): void {
+    this._setState(server, "ready");
+    server.retryCount = 0;
+    server.lastError = null;
+    server.pendingAuthChallenge = undefined;
+    // WHY: Fire only after the server is observably ready with a cleared lastError, so a
+    // listener that repaints session state never sees a half-transitioned server.
+    this.onServerReady?.(server.name);
+  }
+
   private async _handshakeAndDiscover(params: HandshakeParams): Promise<void> {
     const { server, client, transport, timeoutMs, signal, currentCwd } = params;
     await connectClientWithTimeout({
@@ -605,20 +631,15 @@ export class ServerManager {
       server.childPid = transport.pid;
     }
     // Readiness includes tool discovery, not just the MCP handshake.
-    if (this.onToolRefresh) {
-      await this.onToolRefresh(server.name, client, {
-        requestTimeoutMs: timeoutMs,
-        signal,
-      });
-    }
+    await runInitialToolDiscovery({
+      serverName: server.name,
+      signal,
+      runRefresh: () =>
+        this.onToolRefresh?.(server.name, client, { requestTimeoutMs: timeoutMs, signal }),
+      consumePending: () => this._consumePendingToolRefresh(server),
+      onSettled: () => this._markServerReady(server),
+    });
     if (signal.aborted) throw new AuthCancelledError(server.name);
-    this._setState(server, "ready");
-    server.retryCount = 0;
-    server.lastError = null;
-    server.pendingAuthChallenge = undefined;
-    // WHY: Fire only after the server is observably ready with a cleared lastError, so a
-    // listener that repaints session state never sees a half-transitioned server.
-    this.onServerReady?.(server.name);
     if (server.cwd && server.cwd !== currentCwd) {
       void client.sendRootsListChanged().catch(() => {
         // WHY: Best-effort notification if cwd was updated while handshake was in flight.
@@ -766,6 +787,7 @@ export class ServerManager {
     if (server.client === client) {
       server.client = null;
       server.transport = undefined;
+      server.pendingToolRefresh = false;
     }
   }
 
@@ -803,6 +825,7 @@ export class ServerManager {
     corruptStateRecovered = false,
   ): Promise<void> {
     server.lastError = null;
+    server.pendingToolRefresh = false;
     const currentCwd = server.cwd ?? cwd;
     server.cwd = currentCwd;
     const timeoutMs = this.resolveRequestTimeoutMs(server);
@@ -996,6 +1019,7 @@ export class ServerManager {
 
     this._setState(server, "stopped", "shutdown");
     server.lastError = null;
+    server.pendingToolRefresh = false;
     this.onServerStopped?.(server.name);
     const client = server.client;
     // WHY: shared with _cleanupFailedConnect so a PID only visible through the transport

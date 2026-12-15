@@ -5988,4 +5988,123 @@ describe("refreshTools superseded failures", () => {
     await assert.doesNotReject(stale);
     assert.deepEqual(authErrors, []);
   });
+
+  it("drops failures and 401 auth errors when superseded by deactivateServer() or removeServerTools()", async () => {
+    for (const action of ["deactivate", "remove"] as const) {
+      const mockPi = {
+        registerTool: () => undefined,
+        getActiveTools: () => [] as string[],
+        setActiveTools: () => undefined,
+      };
+      const bridge = new ToolBridge(BRIDGE_SETTINGS, mockPi);
+      const authErrors: string[] = [];
+      bridge.setAuthErrorCallback((srv) => { authErrors.push(srv); });
+
+      for (const errToThrow of [
+        new SdkMcpError(ErrorCode.InternalError, `Injected ${action} error`),
+        new AuthRequiredError("srv", `Injected ${action} 401`),
+      ]) {
+        let release: (() => void) | undefined;
+        const client = {
+          request: async () => {
+            await new Promise<void>((resolve) => { release = resolve; });
+            throw errToThrow;
+          },
+        } as unknown as Client;
+
+        const stale = bridge.refreshTools("srv", client);
+        if (action === "deactivate") {
+          bridge.deactivateServer("srv");
+        } else {
+          bridge.removeServerTools("srv");
+        }
+        release?.();
+        await assert.doesNotReject(stale);
+      }
+
+      assert.deepEqual(authErrors, [], `${action} must suppress stale onAuthError`);
+    }
+  });
+
+  it("drops failures and 401 auth errors when superseded via isCurrent() returning false", async () => {
+    const mockPi = {
+      registerTool: () => undefined,
+      getActiveTools: () => [] as string[],
+      setActiveTools: () => undefined,
+    };
+    const bridge = new ToolBridge(BRIDGE_SETTINGS, mockPi);
+    const authErrors: string[] = [];
+    bridge.setAuthErrorCallback((srv) => { authErrors.push(srv); });
+
+    for (const errToThrow of [
+      new SdkMcpError(ErrorCode.InternalError, "Injected stale client error"),
+      new AuthRequiredError("srv", "Injected stale client 401"),
+    ]) {
+      let current = true;
+      let release: (() => void) | undefined;
+      const client = {
+        request: async () => {
+          await new Promise<void>((resolve) => { release = resolve; });
+          throw errToThrow;
+        },
+      } as unknown as Client;
+
+      const stale = bridge.refreshTools("srv", client, () => current);
+      current = false;
+      release?.();
+
+      await assert.doesNotReject(stale);
+    }
+
+    assert.deepEqual(authErrors, []);
+  });
+
+  it("still rejects and triggers onAuthError for non-superseded failures, even when onAuthError deactivates the server", async () => {
+    const mockPi = {
+      registerTool: () => undefined,
+      getActiveTools: () => [] as string[],
+      setActiveTools: () => undefined,
+    };
+    const bridge = new ToolBridge(BRIDGE_SETTINGS, mockPi);
+    const authErrors: string[] = [];
+    bridge.setAuthErrorCallback((srv) => {
+      authErrors.push(srv);
+      // Mirror handleUnauthorizedServerError -> _shutdown -> deactivateServer:
+      // tearing down the server inside onAuthError must not swallow the current 401's rejection.
+      bridge.deactivateServer(srv);
+    });
+
+    const failingClient = {
+      request: async () => {
+        throw new SdkMcpError(ErrorCode.InternalError, "Current tools/list error");
+      },
+    } as unknown as Client;
+    await assert.rejects(
+      () => bridge.refreshTools("srv", failingClient),
+      (err: unknown) => err instanceof McpError && /Current tools\/list error/.test(err.message),
+    );
+    assert.deepEqual(authErrors, []);
+
+    const unauthorizedClient = {
+      request: async () => {
+        throw new AuthRequiredError("srv", "Current unauthorized error");
+      },
+    } as unknown as Client;
+    await assert.rejects(
+      () => bridge.refreshTools("srv", unauthorizedClient),
+      (err: unknown) => err instanceof McpError && err.cause instanceof AuthRequiredError,
+    );
+    assert.deepEqual(authErrors, ["srv"]);
+
+    // If onAuthError itself throws after tearing down the server, propagate that error too.
+    bridge.setAuthErrorCallback((srv) => {
+      bridge.deactivateServer(srv);
+      throw new Error("onAuthError boom");
+    });
+    await assert.rejects(
+      () => bridge.refreshTools("srv", unauthorizedClient),
+      /onAuthError boom/,
+    );
+  });
 });
+

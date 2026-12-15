@@ -207,3 +207,51 @@ export function readClientInstructions(client: Client): string | undefined {
   return typeof client.getInstructions === "function" ? client.getInstructions() : undefined;
 }
 
+/** Upper bound on initial `tools/list` passes when `notifications/tools/list_changed` arrives during startup (#345). */
+export const MAX_STARTUP_TOOL_REFRESHES = 5;
+
+export interface RunInitialToolDiscoveryOptions {
+  serverName: string;
+  signal: AbortSignal;
+  /** Perform one refresh pass; returning `undefined` means no refresh callback is registered. */
+  runRefresh: () => Promise<void> | undefined;
+  /** Read and atomically clear the server's `pendingToolRefresh` flag. */
+  consumePending: () => boolean;
+  /**
+   * Invoked synchronously once initial discovery finishes with no pending refresh
+   * (or hits the pass limit), closing any microtask gap before transitioning to `"ready"`.
+   */
+  onSettled?: () => void;
+}
+
+/**
+ * Run initial `tools/list` discovery during startup, repeating while
+ * `notifications/tools/list_changed` arrived mid-discovery.
+ * Bounded so a server emitting `list_changed` on every `tools/list` cannot livelock connect (#345).
+ */
+export async function runInitialToolDiscovery(options: RunInitialToolDiscoveryOptions): Promise<void> {
+  const { serverName, signal, runRefresh, consumePending, onSettled } = options;
+  for (let pass = 0; pass < MAX_STARTUP_TOOL_REFRESHES; pass++) {
+    consumePending();
+    const pending = runRefresh();
+    if (!pending) {
+      if (!signal.aborted) onSettled?.();
+      return;
+    }
+    await pending;
+    if (signal.aborted) return;
+    if (!consumePending()) {
+      onSettled?.();
+      return;
+    }
+  }
+  reportDiagnostic({
+    level: "warn",
+    event: "server.startup_tools_refresh_limit",
+    server: serverName,
+    message: `Initial tool discovery for ${serverName} reached the ${MAX_STARTUP_TOOL_REFRESHES}-pass refresh limit while notifications/tools/list_changed kept arriving`,
+    fields: { maxPasses: MAX_STARTUP_TOOL_REFRESHES },
+  });
+  onSettled?.();
+}
+

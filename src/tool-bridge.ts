@@ -320,6 +320,7 @@ export class ToolBridge {
     const effectiveTimeoutMs = this._recordServerTimeout(serverName, options?.requestTimeoutMs);
     const gen = this._bumpRefreshGeneration(serverName);
     const isSuperseded = (): boolean => this.refreshGenerations.get(serverName) !== gen || !isCurrent();
+    let authErrorInvoked = false;
 
     let tools: Awaited<ReturnType<typeof discoverServerTools>>;
     try {
@@ -330,13 +331,19 @@ export class ToolBridge {
         signal: options?.signal,
         // WHY: a refresh that a newer refreshTools(), deactivateServer(), or removeServerTools()
         // already superseded must not start the auth-error path either (#345).
-        onAuthError: (srv, err) => (isSuperseded() ? undefined : this.onAuthError?.(srv, err)),
+        onAuthError: (srv, err) => {
+          if (isSuperseded()) return undefined;
+          authErrorInvoked = true;
+          return this.onAuthError?.(srv, err);
+        },
       });
     } catch (err) {
       // WHY: A failure from a refresh that a newer refreshTools(), deactivateServer(), or
       // removeServerTools() already superseded must not reach the user as a refresh error;
-      // the newer state is authoritative.
-      if (isSuperseded()) return;
+      // the newer state is authoritative. When a current 401/403 already invoked `onAuthError`,
+      // that callback tears down the server itself (superseding this refresh), so still rethrow
+      // to preserve caller error semantics and info-level diagnostics (#345).
+      if (!authErrorInvoked && isSuperseded()) return;
       throw err;
     }
 
