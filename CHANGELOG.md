@@ -6,6 +6,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.16.19] - 2026-12-16
+
 ### Fixed
 - Record terminal-sanitized, secret-redacted `stdio` stdout JSON-RPC parse errors (`SyntaxError` and concisely summarized `ZodError`) in `/mcp <name>` recent output (`[stdout] Non-JSON-RPC output: ...`) and `server.stdout_parse_error` `warn` diagnostics both during handshake and after connect (capped at 20 lines per connection attempt with a single suppression notice), without aborting connects or triggering recovery on noisy banners like `dotenv` (#349).
 - Preserve `patternProperties` (filtering non-`/u` regex keys safely and dropping sibling `additionalProperties` restrictions when an uncompilable pattern was omitted), boolean JSON Schemas (`false` / `true` in root, properties, `items`, `prefixItems`, and `$ref` targets), non-primitive `const` / `enum` values, empty `enum: []`, JSON Schema 2020-12 `$ref` sibling keywords, `not`, `propertyNames`, and `dependentRequired` during TypeBox conversion so valid dynamic-key tool calls are not falsely rejected and validation constraints are enforced locally and rendered cleanly in `codemode` (#347).
