@@ -1363,6 +1363,161 @@ describe("convertJsonSchemaToTypebox", () => {
       /constructor: must be number/,
     );
   });
+
+  it("translates Draft-04 / OpenAPI 3.0 boolean exclusiveMinimum and exclusiveMaximum bounds (#347)", async () => {
+    const { validateToolArguments } = await import("@earendil-works/pi-ai");
+
+    // Paired `exclusiveMinimum: true` + `minimum` becomes numeric `exclusiveMinimum` without mutating input
+    const rawMin: Record<string, unknown> = {
+      type: "number",
+      minimum: 0,
+      exclusiveMinimum: true,
+      multipleOf: 0.5,
+    };
+    const convertedMin = convertJsonSchemaToTypebox(rawMin) as SchemaJson;
+    assert.equal(convertedMin.exclusiveMinimum, 0);
+    assert.equal(Object.hasOwn(convertedMin, "minimum"), false);
+    assert.equal(convertedMin.multipleOf, 0.5);
+    assert.deepEqual(rawMin, { type: "number", minimum: 0, exclusiveMinimum: true, multipleOf: 0.5 });
+    // Preserves canonical SCHEMA_OPTION_KEYS order (`exclusiveMinimum` before `multipleOf`)
+    const minKeys = Object.keys(convertedMin);
+    assert.ok(
+      minKeys.indexOf("exclusiveMinimum") < minKeys.indexOf("multipleOf"),
+      `Expected exclusiveMinimum before multipleOf, got ${minKeys.join(", ")}`,
+    );
+
+    // Paired `exclusiveMaximum: true` + `maximum` on integer with both bounds
+    const convertedInt = convertJsonSchemaToTypebox({
+      type: "integer",
+      minimum: 0,
+      exclusiveMinimum: true,
+      maximum: 10,
+      exclusiveMaximum: true,
+    }) as SchemaJson;
+    assert.equal(convertedInt.type, "integer");
+    assert.equal(convertedInt.exclusiveMinimum, 0);
+    assert.equal(convertedInt.exclusiveMaximum, 10);
+    assert.equal(Object.hasOwn(convertedInt, "minimum"), false);
+    assert.equal(Object.hasOwn(convertedInt, "maximum"), false);
+
+    // Boolean `false` keeps inclusive `minimum` / `maximum` and drops the boolean flags
+    const convertedInclusive = convertJsonSchemaToTypebox({
+      type: "number",
+      minimum: 0,
+      exclusiveMinimum: false,
+      maximum: 10,
+      exclusiveMaximum: false,
+    }) as SchemaJson;
+    assert.equal(convertedInclusive.minimum, 0);
+    assert.equal(convertedInclusive.maximum, 10);
+    assert.equal(Object.hasOwn(convertedInclusive, "exclusiveMinimum"), false);
+    assert.equal(Object.hasOwn(convertedInclusive, "exclusiveMaximum"), false);
+
+    // Orphan boolean `true` (missing or non-numeric bound) is ignored cleanly
+    const orphanMissing = convertJsonSchemaToTypebox({
+      type: "number",
+      exclusiveMinimum: true,
+      exclusiveMaximum: true,
+    }) as SchemaJson;
+    assert.equal(Object.hasOwn(orphanMissing, "exclusiveMinimum"), false);
+    assert.equal(Object.hasOwn(orphanMissing, "exclusiveMaximum"), false);
+
+    const orphanNonNumeric = convertJsonSchemaToTypebox({
+      type: "number",
+      minimum: "0",
+      exclusiveMinimum: true,
+    }) as SchemaJson;
+    assert.equal(Object.hasOwn(orphanNonNumeric, "minimum"), false);
+    assert.equal(Object.hasOwn(orphanNonNumeric, "exclusiveMinimum"), false);
+
+    // End-to-end validation via Pi's validateToolArguments across direct, nullable, inclusive, and $ref fields
+    const toolParameters = convertJsonSchemaToTypebox({
+      type: "object",
+      $defs: {
+        StrictMax: { type: "number", maximum: 10, exclusiveMaximum: true },
+      },
+      properties: {
+        strictMin: { type: "number", minimum: 0, exclusiveMinimum: true },
+        strictInt: {
+          type: "integer",
+          minimum: 0,
+          exclusiveMinimum: true,
+          maximum: 10,
+          exclusiveMaximum: true,
+        },
+        inclusive: {
+          type: "number",
+          minimum: 0,
+          exclusiveMinimum: false,
+          maximum: 10,
+          exclusiveMaximum: false,
+        },
+        nullableMin: { type: ["number", "null"], minimum: 5, exclusiveMinimum: true },
+        refMax: { $ref: "#/$defs/StrictMax" },
+      },
+    });
+    const tool = { name: "bounds_tool", description: "bounds_tool", parameters: toolParameters };
+
+    assert.deepEqual(
+      validateToolArguments(tool, {
+        type: "toolCall",
+        id: "call_bounds_ok",
+        name: "bounds_tool",
+        arguments: { strictMin: 0.5, strictInt: 1, inclusive: 0, nullableMin: null, refMax: 9.5 },
+      }),
+      { strictMin: 0.5, strictInt: 1, inclusive: 0, nullableMin: null, refMax: 9.5 },
+    );
+    assert.deepEqual(
+      validateToolArguments(tool, {
+        type: "toolCall",
+        id: "call_bounds_ok_2",
+        name: "bounds_tool",
+        arguments: { strictInt: 9, inclusive: 10, nullableMin: 5.5 },
+      }),
+      { strictInt: 9, inclusive: 10, nullableMin: 5.5 },
+    );
+
+    assert.throws(
+      () =>
+        validateToolArguments(tool, {
+          type: "toolCall",
+          id: "call_bounds_min_eq",
+          name: "bounds_tool",
+          arguments: { strictMin: 0 },
+        }),
+      /strictMin: must be > 0/,
+    );
+    assert.throws(
+      () =>
+        validateToolArguments(tool, {
+          type: "toolCall",
+          id: "call_bounds_int_max_eq",
+          name: "bounds_tool",
+          arguments: { strictInt: 10 },
+        }),
+      /strictInt: must be < 10/,
+    );
+    assert.throws(
+      () =>
+        validateToolArguments(tool, {
+          type: "toolCall",
+          id: "call_bounds_nullable_min_eq",
+          name: "bounds_tool",
+          arguments: { nullableMin: 5 },
+        }),
+      /nullableMin/,
+    );
+    assert.throws(
+      () =>
+        validateToolArguments(tool, {
+          type: "toolCall",
+          id: "call_bounds_ref_max_eq",
+          name: "bounds_tool",
+          arguments: { refMax: 10 },
+        }),
+      /refMax: must be < 10/,
+    );
+  });
 });
 
 // ── Tool Name Sanitization ────────────────────────────────────────────────────

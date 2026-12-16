@@ -105,7 +105,31 @@ function hasSchemaOptionValue(
   return typeof value === kind;
 }
 
-function extractSchemaOptions(schema: Record<string, unknown>): Record<string, unknown> {
+// WHY: Draft-04 / OpenAPI 3.0 express exclusive bounds as a boolean flag beside `minimum` /
+// `maximum`, while Draft 2020-12 and TypeBox use a numeric `exclusiveMinimum` / `exclusiveMaximum`.
+// Translate paired boolean `true` flags into numeric exclusive bounds before option extraction so
+// canonical `SCHEMA_OPTION_KEYS` ordering is preserved; `false` or orphan boolean flags are
+// already ignored by `hasSchemaOptionValue`'s numeric check.
+function normalizeBooleanBound(
+  schema: Record<string, unknown>,
+  bound: "minimum" | "maximum",
+  exclusiveKey: "exclusiveMinimum" | "exclusiveMaximum",
+): Record<string, unknown> {
+  if (schema[exclusiveKey] !== true || typeof schema[bound] !== "number") {
+    return schema;
+  }
+  const normalized = { ...schema };
+  normalized[exclusiveKey] = schema[bound];
+  delete normalized[bound];
+  return normalized;
+}
+
+function extractSchemaOptions(rawSchema: Record<string, unknown>): Record<string, unknown> {
+  const schema = normalizeBooleanBound(
+    normalizeBooleanBound(rawSchema, "minimum", "exclusiveMinimum"),
+    "maximum",
+    "exclusiveMaximum",
+  );
   const opts: Record<string, unknown> = {};
   for (const [key, kind] of SCHEMA_OPTION_KEYS) {
     if (hasSchemaOptionValue(schema, key, kind)) {
