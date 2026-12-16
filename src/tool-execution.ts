@@ -244,10 +244,10 @@ export function createPiToolDefinition(options: CreatePiToolDefinitionOptions): 
     exposure: toPiToolExposure(exposure),
     namespace,
     // WHY: explicit belt-and-suspenders alongside `exposure` — older Pi 1.x runtimes do not
-    // inspect `exposure`, and when a `--tools` allowlist explicitly matches `<prefix>_*`,
+    // inspect `exposure`, and when a `--tools` allowlist explicitly matches `<prefix>_<server>_*`,
     // `_reconcileActiveTools` still keeps non-`direct` tools inactive until `tool_search` loads
     // them (note: Pi 1.3.0's `isMcpToolName()` only auto-exempts `mcp__*`, so `--tools` callers
-    // must include `<prefix>_*` for single-underscore MCP tools to stay registered).
+    // must include `<prefix>_<server>_*` for single-underscore MCP tools to stay registered).
     ...(exposure === "direct" ? {} : { defaultActive: false }),
     ...(toolAnnotations ? { annotations: toolAnnotations } : {}),
 

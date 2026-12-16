@@ -1882,10 +1882,34 @@ describe("ToolBridge", () => {
     assert.equal(bridge.hasAllIndirectToolsFiltered("filtered"), true);
     assert.deepEqual([...bridge.getServerExposures("filtered")], []);
     assert.equal(warnings.length, 3);
-    assert.match(warnings[2]!, /include mcp_\* in --tools/);
+    assert.match(warnings[2]!, /include mcp_filtered_\* in --tools/);
 
     bridge.deactivateServer("filtered");
     assert.equal(bridge.hasAllIndirectToolsFiltered("filtered"), false);
+
+    // Under --no-tools (empty getAllTools()), ToolBridge stays quiet across pre-activation and
+    // server refresh while still recording that indirect tools were filtered out (#340).
+    baseTools = [];
+    activeTools = [];
+    warnings.length = 0;
+    bridge.ensureDiscoveryTools(["codemode", "deferred"]);
+    await bridge.refreshTools("no_tools_srv", listingClient(["query"]), { exposure: "codemode" });
+    assert.equal(bridge.hasAllIndirectToolsFiltered("no_tools_srv"), true);
+    assert.deepEqual([...bridge.getServerExposures("no_tools_srv")], []);
+    assert.deepEqual(warnings, []);
+    bridge.deactivateServer("no_tools_srv");
+
+    // Under --tools read (nonempty registry without reaching discovery tools), only the
+    // unreachable warning fires — refreshTools does not emit a duplicate --tools filter hint.
+    baseTools = [{ name: "read" }];
+    activeTools = ["read"];
+    warnings.length = 0;
+    bridge.ensureDiscoveryTools(["codemode"]);
+    await bridge.refreshTools("read_only_srv", listingClient(["query"]), { exposure: "codemode" });
+    assert.equal(bridge.hasAllIndirectToolsFiltered("read_only_srv"), true);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0]!, /neither is active;/);
+    bridge.deactivateServer("read_only_srv");
   });
 
   it("does not resurrect another server's deactivated direct tool when deactivateServer or removeServerTools triggers --tools registry refresh", async () => {

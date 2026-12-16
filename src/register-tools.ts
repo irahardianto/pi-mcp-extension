@@ -22,6 +22,7 @@ import {
   type ServerStatusRow,
 } from "./server-status.js";
 import type { ToolActivity, ToolBridge } from "./tool-bridge.js";
+import { formatServerToolFilterHint } from "./tool-exposure.js";
 import { MANAGEMENT_TOOL_NAMES } from "./tool-names.js";
 
 export interface ManagementToolDeps {
@@ -162,8 +163,9 @@ export function registerManagementTools(
         throw new Error("MCP server connected, but some tools configured as direct are inactive. Check Pi tool restrictions or extension conflicts; mcp_status reports discovered, active, expected, and inactiveDirect counts.");
       }
       if (bridge.hasAllIndirectToolsFiltered(name)) {
+        const hint = formatServerToolFilterHint(bridge.getToolPrefix(), name);
         throw new Error(
-          `MCP server connected, but Pi tool restrictions (--tools / --exclude-tools) filtered out its indirect tools; include ${bridge.getToolPrefix()}_* in --tools so codemode and tool_search can reach them.`,
+          `MCP server connected, but Pi tool restrictions (--tools / --exclude-tools) filtered out its indirect tools; ${hint}.`,
         );
       }
       const activity = bridge.getToolActivity(name);
