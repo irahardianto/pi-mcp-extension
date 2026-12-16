@@ -946,9 +946,9 @@ it("extension lifecycle activates reaching discovery tools, warns once when unre
     notifications.length = 0;
     await assert.rejects(
       () => mockExt.tools.get("mcp_connect").execute("c-filt", { name: "lazy_docs" }, undefined, undefined, ctx),
-      /filtered out its indirect tools; include mcp_\* in --tools/,
+      /filtered out its indirect tools; include mcp_lazy_docs_\* in --tools/,
     );
-    assert.ok(notifications.some((n) => n.level === "warning" && n.message.includes("include mcp_* in --tools")));
+    assert.ok(notifications.some((n) => n.level === "warning" && n.message.includes("include mcp_lazy_docs_* in --tools")));
     notifications.length = 0;
     await mockExt.commands.get("mcp").handler("lazy_docs", ctx);
     assert.match(

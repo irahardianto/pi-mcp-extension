@@ -54,12 +54,12 @@ Because `codemode` and `tool_search` do not inline MCP server lists in their own
 - **Pre-activation**: Reaching discovery tools (`codemode` / `tool_search`) are pre-activated at session start for all enabled or connected indirect servers (eager, lazy, and manually started `enabled: false`) so connecting a lazy server mid-session does not churn active tools.
 - **Session/branch preservation**: Reaching discovery tools are restored after `/tree` (`session_tree`) without re-activating inactive `direct` tools, and indirect tools activated during a session survive `--continue`, `/resume`, `/fork`, `/tree`, and `/reload`.
 - **Disconnect hiding**: Stopping, removing, or withdrawing a server's tool re-registers it as `hidden` and rejects stale calls until the server reconnects, so `tool_search` and `codemode` never surface disconnected tools.
-- **Unreachable warnings**: When indirect tools (`deferred` or `codemode`) are configured and neither `tool_search` nor `codemode` ends up active — or when Pi's `--tools` / `--exclude-tools` filter removes all of a server's indirect tools — Pi surfaces a session warning.
+- **Unreachable warnings**: When Pi has registered tools and neither `tool_search` nor `codemode` ends up active, the extension warns that configured indirect tools are unreachable. If either discovery tool is registered and Pi's filter removes every indirect tool from a server, the extension shows a server-specific filter hint.
 - **Memory note**: `deferred` and `codemode` tools still live in `tool_search` / `codemode`'s registry, and `hidden` tools remain registered — the saving is the per-turn model declaration budget and choice space, not process memory.
 - **Pi `< 1.3.0` compatibility**: On Pi `< 1.3.0`, `isError: true` continues rejecting with `McpError`.
 
 > [!NOTE]
-> Pi 1.3.0's `--tools` CLI allowlist only auto-exempts `mcp__*` (double-underscore) identifiers. Because `pi-mcp-extension` names tools `<toolPrefix>_<server>_<tool>` (`mcp_*` by default), include `mcp_*` (or `<toolPrefix>_*`) when passing `--tools` on the CLI so deferred and codemode MCP tools remain registered for `tool_search` and `codemode` (for example: `--tools read,codemode,mcp_*`).
+> When using `--tools`, keep the discovery tool and the intended server's tools in the allowlist, for example `--tools read,codemode,mcp_docs_*` for a server named `docs`. The broad `mcp_*` pattern also activates management and resource tools and other servers' direct tools. If a server pattern overlaps other names (for example `mcp_list_*` matches `mcp_list_resources`, and `mcp_docs_*` also matches tools from `docs_internal`), list the intended tool names explicitly. Pi 1.3.0 auto-exempts `mcp__*` identifiers from `--tools`. Set `settings.toolPrefix` to `mcp_` to use that naming convention.
 
 ## Deterministic Tool Naming & Collision Safety
 

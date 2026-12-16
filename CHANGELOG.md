@@ -6,6 +6,23 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.16.17] - 2026-12-16
+
+### Fixed
+- Use server-specific `--tools` hints for filtered indirect MCP tools, and omit discovery warnings when Pi has no tools registered (#340).
+
+## [1.16.16] - 2026-12-15
+
+### Fixed
+- Preserve `notifications/tools/list_changed` arriving during initial `tools/list` discovery (both single-page and paginated) by coalescing and re-fetching up to 5 passes before marking the server ready, and suppress stale failures and `401`/`403` auth-error callbacks from `tools/list` refreshes already superseded by a newer refresh, stop, removal, or client replacement (#345).
+
+## [1.16.15] - 2026-12-13
+
+### Fixed
+- Ignore consecutive `session_start` deliveries carrying the same event object in Pi 1.3.0 RPC mode, preventing duplicate eager-server start attempts, config-error notifications, and discovery-warning resets (#344). Overlapping duplicates join the in-flight startup, distinct events still run, and shutdown resets the duplicate guard.
+
+## [1.16.14] - 2026-12-13
+
 ### Fixed
 - `/mcp`, `/mcp <name>`, `/mcp:start`, `/mcp:stop`, `/mcp:resources`, and `/mcp:auth` now write sanitized, multi-line-preserving output to `stderr` when no UI is active (`pi -p` / `--mode json`) instead of discarding it, and headless `/mcp:auth` (including `--reset`) immediately reports that interactive authorization requires an interactive Pi session (#351).
 - Draft-04 / OpenAPI 3.0 boolean `exclusiveMinimum: true` / `exclusiveMaximum: true` paired with `minimum` / `maximum` now convert to a numeric exclusive bound instead of dropping the bound, so boundary values are rejected locally and `codemode` declarations show `@exclusiveMinimum` (#347).

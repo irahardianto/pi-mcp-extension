@@ -2502,3 +2502,936 @@ describe("fast-fail deterministic stdio spawn errors (#335)", () => {
     }
   });
 });
+
+describe("notifications/tools/list_changed startup coalescing and superseded refresh errors (#345)", () => {
+  interface InMemoryJsonRpcMessage {
+    jsonrpc: "2.0";
+    id?: string | number;
+    method?: string;
+    params?: Record<string, unknown>;
+    result?: unknown;
+    error?: { code: number; message: string };
+  }
+
+  function createInMemoryMcpTransport(
+    onToolsList: (
+      params: { id: string | number; cursor?: string | undefined },
+      controls: {
+        reply: (result: Record<string, unknown>) => void;
+        replyError: (code: number, message: string) => void;
+        notifyToolsChanged: () => void;
+      },
+    ) => void,
+  ): { transport: Transport; notifyToolsChanged: () => void } {
+    const transport: Transport = {
+      start: async () => undefined,
+      close: async () => undefined,
+      send: async (message: unknown) => {
+        const msg = message as InMemoryJsonRpcMessage;
+        if (msg.method === "initialize" && msg.id !== undefined) {
+          queueMicrotask(() => {
+            transport.onmessage?.({
+              jsonrpc: "2.0",
+              id: msg.id!,
+              result: {
+                protocolVersion: "2025-03-26",
+                capabilities: { tools: { listChanged: true } },
+                serverInfo: { name: "fake-dynamic", version: "1.0.0" },
+              },
+            });
+          });
+          return;
+        }
+        if (msg.method === "tools/list" && msg.id !== undefined) {
+          const cursor = typeof msg.params?.cursor === "string" ? msg.params.cursor : undefined;
+          onToolsList(
+            { id: msg.id, cursor },
+            {
+              reply: (result) => {
+                transport.onmessage?.({ jsonrpc: "2.0", id: msg.id!, result });
+              },
+              replyError: (code, errorMessage) => {
+                transport.onmessage?.({
+                  jsonrpc: "2.0",
+                  id: msg.id!,
+                  error: { code, message: errorMessage },
+                });
+              },
+              notifyToolsChanged: () => {
+                transport.onmessage?.({
+                  jsonrpc: "2.0",
+                  method: "notifications/tools/list_changed",
+                });
+              },
+            },
+          );
+        }
+      },
+    };
+    return {
+      transport,
+      notifyToolsChanged: () => {
+        transport.onmessage?.({
+          jsonrpc: "2.0",
+          method: "notifications/tools/list_changed",
+        });
+      },
+    };
+  }
+
+  it("re-fetches tools before ready when notifications/tools/list_changed arrives during single-page initial tools/list (#345)", async (t) => {
+    const settings = { toolPrefix: "mcp", requestTimeoutMs: 5000, maxRetries: 0 };
+    const manager = new ServerManager({
+      settings,
+      mcpServers: {
+        srv: {
+          transport: "streamable-http",
+          url: "http://127.0.0.1:1/mcp",
+          args: [],
+          lifecycle: "lazy",
+        },
+      },
+    });
+    const mockPi = makeMockPi();
+    const bridge = new ToolBridge(settings, mockPi);
+    manager.setToolRefreshCallback(async (name, client, options) => {
+      await bridge.refreshTools(
+        name,
+        client,
+        () => {
+          const current = manager.getServer(name);
+          return current?.client === client && current.state !== "stopped";
+        },
+        options,
+      );
+    });
+
+    let listCalls = 0;
+    t.mock.method(manager, "createTransport", () => {
+      const { transport } = createInMemoryMcpTransport((_params, { reply, notifyToolsChanged }) => {
+        listCalls++;
+        if (listCalls === 1) {
+          // Server warms up and sends list_changed while initial page 1 is still in flight.
+          queueMicrotask(() => {
+            notifyToolsChanged();
+            reply({ tools: [{ name: "initial_old", inputSchema: { type: "object" } }] });
+          });
+          return;
+        }
+        queueMicrotask(() => {
+          reply({ tools: [{ name: "warmed_new", inputSchema: { type: "object" } }] });
+        });
+      });
+      return transport;
+    });
+
+    try {
+      await manager.startServer("srv", process.cwd());
+      assert.equal(manager.getServer("srv")?.state, "ready");
+      assert.equal(listCalls, 2);
+      assert.deepEqual(mockPi.getActiveTools(), ["mcp_srv_warmed_new"]);
+    } finally {
+      await manager.shutdownAll();
+    }
+  });
+
+  it("re-fetches tools before ready when notifications/tools/list_changed arrives during paginated initial tools/list (#345)", async (t) => {
+    const settings = { toolPrefix: "mcp", requestTimeoutMs: 5000, maxRetries: 0 };
+    const manager = new ServerManager({
+      settings,
+      mcpServers: {
+        srv: {
+          transport: "streamable-http",
+          url: "http://127.0.0.1:1/mcp",
+          args: [],
+          lifecycle: "lazy",
+        },
+      },
+    });
+    const mockPi = makeMockPi();
+    const bridge = new ToolBridge(settings, mockPi);
+    manager.setToolRefreshCallback(async (name, client, options) => {
+      await bridge.refreshTools(
+        name,
+        client,
+        () => {
+          const current = manager.getServer(name);
+          return current?.client === client && current.state !== "stopped";
+        },
+        options,
+      );
+    });
+
+    let pass = 0;
+    let totalRequests = 0;
+    t.mock.method(manager, "createTransport", () => {
+      const { transport } = createInMemoryMcpTransport(({ cursor }, { reply, notifyToolsChanged }) => {
+        totalRequests++;
+        if (!cursor) {
+          pass++;
+          if (pass === 1) {
+            queueMicrotask(() => {
+              reply({
+                tools: [{ name: "page1_tool", inputSchema: { type: "object" } }],
+                nextCursor: "p2",
+              });
+            });
+            return;
+          }
+          queueMicrotask(() => {
+            reply({
+              tools: [
+                { name: "page1_tool", inputSchema: { type: "object" } },
+                { name: "brand_new_tool", inputSchema: { type: "object" } },
+              ],
+            });
+          });
+          return;
+        }
+        queueMicrotask(() => {
+          notifyToolsChanged();
+          reply({
+            tools: [{ name: "page2_old", inputSchema: { type: "object" } }],
+          });
+        });
+      });
+      return transport;
+    });
+
+    try {
+      await manager.startServer("srv", process.cwd());
+      assert.equal(manager.getServer("srv")?.state, "ready");
+      assert.equal(pass, 2);
+      assert.equal(totalRequests, 3);
+      assert.deepEqual(mockPi.getActiveTools(), ["mcp_srv_brand_new_tool", "mcp_srv_page1_tool"]);
+    } finally {
+      await manager.shutdownAll();
+    }
+  });
+
+  it("bounds startup tool refreshes when a server emits notifications/tools/list_changed on every tools/list and logs a warning (#345)", async (t) => {
+    const { mkdtemp, rm, readFile } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const { DebugLog, setDebugLog } = await import("../src/debug-log.js");
+    const { MAX_STARTUP_TOOL_REFRESHES } = await import("../src/tool-discovery.js");
+
+    const logDir = await mkdtemp(join(tmpdir(), "pi-mcp-startup-limit-"));
+    const debugLog = new DebugLog(logDir);
+    setDebugLog(debugLog);
+
+    const settings = { toolPrefix: "mcp", requestTimeoutMs: 5000, maxRetries: 0 };
+    const manager = new ServerManager({
+      settings,
+      mcpServers: {
+        chatty: {
+          transport: "streamable-http",
+          url: "http://127.0.0.1:1/mcp",
+          args: [],
+          lifecycle: "lazy",
+        },
+      },
+    });
+    const mockPi = makeMockPi();
+    const bridge = new ToolBridge(settings, mockPi);
+    manager.setToolRefreshCallback(async (name, client, options) => {
+      await bridge.refreshTools(name, client, options);
+    });
+
+    let listCalls = 0;
+    let notifyLive: (() => void) | undefined;
+    t.mock.method(manager, "createTransport", () => {
+      const created = createInMemoryMcpTransport((_params, { reply, notifyToolsChanged }) => {
+        listCalls++;
+        queueMicrotask(() => {
+          if (listCalls <= MAX_STARTUP_TOOL_REFRESHES) {
+            // Emit list_changed on every startup pass to verify bounded termination.
+            notifyToolsChanged();
+          }
+          reply({
+            tools: [{ name: `tool_v${listCalls}`, inputSchema: { type: "object" } }],
+          });
+        });
+      });
+      notifyLive = created.notifyToolsChanged;
+      return created.transport;
+    });
+
+    try {
+      await manager.startServer("chatty", process.cwd());
+      assert.equal(manager.getServer("chatty")?.state, "ready");
+      assert.equal(listCalls, MAX_STARTUP_TOOL_REFRESHES);
+      assert.deepEqual(mockPi.getActiveTools(), [`mcp_chatty_tool_v${MAX_STARTUP_TOOL_REFRESHES}`]);
+
+      await debugLog.flush();
+      const logContent = await readFile(join(logDir, "pi-mcp.log"), "utf8");
+      assert.ok(
+        logContent.includes("server.startup_tools_refresh_limit"),
+        `Expected startup_tools_refresh_limit diagnostic, got: ${logContent}`,
+      );
+
+      // Subsequent live notification after ready still works normally.
+      notifyLive?.();
+      for (let i = 0; i < 20 && listCalls === MAX_STARTUP_TOOL_REFRESHES; i++) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      assert.equal(listCalls, MAX_STARTUP_TOOL_REFRESHES + 1);
+      assert.deepEqual(mockPi.getActiveTools(), [`mcp_chatty_tool_v${MAX_STARTUP_TOOL_REFRESHES + 1}`]);
+    } finally {
+      setDebugLog(null);
+      await debugLog.flush();
+      await manager.shutdownAll();
+      await rm(logDir, { recursive: true, force: true });
+    }
+  });
+
+  it("ignores notifications/tools/list_changed from a stopped server or stale client (#345)", async (t) => {
+    const settings = { toolPrefix: "mcp", requestTimeoutMs: 5000, maxRetries: 0 };
+    const manager = new ServerManager({
+      settings,
+      mcpServers: {
+        srv: {
+          transport: "streamable-http",
+          url: "http://127.0.0.1:1/mcp",
+          args: [],
+          lifecycle: "lazy",
+        },
+      },
+    });
+    const mockPi = makeMockPi();
+    const bridge = new ToolBridge(settings, mockPi);
+    manager.setToolRefreshCallback(async (name, client, options) => {
+      await bridge.refreshTools(name, client, options);
+    });
+
+    let notifyFirst: (() => void) | undefined;
+    let listCalls = 0;
+    t.mock.method(manager, "createTransport", () => {
+      const created = createInMemoryMcpTransport((_params, { reply }) => {
+        listCalls++;
+        queueMicrotask(() => {
+          reply({ tools: [{ name: `t${listCalls}`, inputSchema: { type: "object" } }] });
+        });
+      });
+      if (!notifyFirst) notifyFirst = created.notifyToolsChanged;
+      return created.transport;
+    });
+
+    try {
+      await manager.startServer("srv", process.cwd());
+      assert.equal(listCalls, 1);
+
+      // Stop server: notification on stopped transport must neither refresh nor set pendingToolRefresh.
+      await manager.stopServer("srv");
+      notifyFirst?.();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(manager.getServer("srv")?.pendingToolRefresh, false);
+      assert.equal(listCalls, 1);
+
+      // Reconnect with a fresh client: late notification on the stale first client must be ignored.
+      await manager.startServer("srv", process.cwd());
+      assert.equal(listCalls, 2);
+      notifyFirst?.();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(listCalls, 2);
+    } finally {
+      await manager.shutdownAll();
+    }
+  });
+
+  it("suppresses UI error toasts and stale 401 teardown when a ready-server list_changed refresh is superseded by a newer refresh (#345)", async (t) => {
+    const { setDiagnosticUi } = await import("../src/debug-log.js");
+    const notifications: Array<{ message: string; level?: string }> = [];
+    setDiagnosticUi(
+      {
+        notify: (message, level) => notifications.push({ message, ...(level ? { level } : {}) }),
+      },
+      true,
+    );
+
+    const settings = { toolPrefix: "mcp", requestTimeoutMs: 5000, maxRetries: 0 };
+    const manager = new ServerManager({
+      settings,
+      mcpServers: {
+        srv: {
+          transport: "streamable-http",
+          url: "http://127.0.0.1:1/mcp",
+          args: [],
+          lifecycle: "lazy",
+          auth: { type: "oauth", clientId: "cid" },
+        },
+      },
+    });
+    const mockPi = makeMockPi();
+    const bridge = new ToolBridge(settings, mockPi);
+    const authErrors: string[] = [];
+    bridge.setAuthErrorCallback(async (name) => {
+      authErrors.push(name);
+      await manager.handleUnauthorizedServerError(name);
+    });
+    manager.setServerStoppedCallback((name) => bridge.deactivateServer(name));
+    manager.setToolRefreshCallback(async (name, client, options) => {
+      await bridge.refreshTools(
+        name,
+        client,
+        () => {
+          const current = manager.getServer(name);
+          return current?.client === client && current.state !== "stopped";
+        },
+        options,
+      );
+    });
+
+    let calls = 0;
+    let rejectStaleInternal: (() => void) | undefined;
+    let rejectStale401: (() => void) | undefined;
+    let notifyLive: (() => void) | undefined;
+    t.mock.method(manager, "createTransport", () => {
+      const created = createInMemoryMcpTransport((_params, { reply, replyError }) => {
+        calls++;
+        if (calls === 1) {
+          queueMicrotask(() => reply({ tools: [{ name: "initial", inputSchema: { type: "object" } }] }));
+          return;
+        }
+        if (calls === 2) {
+          // Burst #1 refresh 1: stalls and fails with -32000 after call 3 succeeds.
+          rejectStaleInternal = () => replyError(-32000, "Injected tools/list failure on call 2");
+          return;
+        }
+        if (calls === 3) {
+          queueMicrotask(() => reply({ tools: [{ name: "final_tool", inputSchema: { type: "object" } }] }));
+          return;
+        }
+        if (calls === 4) {
+          // Burst #2 refresh 1: stalls and fails with 401 after call 5 succeeds.
+          rejectStale401 = () => replyError(-32000, "HTTP 401 Unauthorized on stale refresh");
+          return;
+        }
+        queueMicrotask(() => reply({ tools: [{ name: "still_healthy", inputSchema: { type: "object" } }] }));
+      });
+      notifyLive = created.notifyToolsChanged;
+      return created.transport;
+    });
+
+    const waitUntil = async (predicate: () => boolean): Promise<void> => {
+      for (let i = 0; i < 40 && !predicate(); i++) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      assert.ok(predicate(), "Condition did not become true within microtask/setImmediate turns");
+    };
+
+    try {
+      await manager.startServer("srv", process.cwd());
+      assert.deepEqual(mockPi.getActiveTools(), ["mcp_srv_initial"]);
+
+      // Burst 1: call 2 stalls, call 3 succeeds, then call 2 fails with -32000 -> no error toast.
+      notifyLive?.();
+      await waitUntil(() => rejectStaleInternal !== undefined);
+      notifyLive?.();
+      await waitUntil(() => mockPi.getActiveTools().includes("mcp_srv_final_tool"));
+      rejectStaleInternal?.();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      assert.deepEqual(mockPi.getActiveTools(), ["mcp_srv_final_tool"]);
+      assert.deepEqual(notifications, []);
+
+      // Burst 2: call 4 stalls, call 5 succeeds, then call 4 fails with 401 -> no auth teardown or toast.
+      notifyLive?.();
+      await waitUntil(() => rejectStale401 !== undefined);
+      notifyLive?.();
+      await waitUntil(() => mockPi.getActiveTools().includes("mcp_srv_still_healthy"));
+      rejectStale401?.();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      assert.equal(manager.getServer("srv")?.state, "ready");
+      assert.deepEqual(authErrors, []);
+      assert.deepEqual(notifications, []);
+      assert.deepEqual(mockPi.getActiveTools(), ["mcp_srv_still_healthy"]);
+    } finally {
+      setDiagnosticUi(null, false);
+      await manager.shutdownAll();
+    }
+  });
+
+  it("still logs info-level server.tools_refresh_failed without a duplicate toast on a current mid-session 401 (#345)", async (t) => {
+    const { mkdtemp, rm, readFile } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const { DebugLog, setDebugLog, setDiagnosticUi } = await import("../src/debug-log.js");
+
+    const logDir = await mkdtemp(join(tmpdir(), "pi-mcp-current-401-"));
+    const debugLog = new DebugLog(logDir);
+    setDebugLog(debugLog);
+    const notifications: Array<{ message: string; level?: string }> = [];
+    setDiagnosticUi(
+      {
+        notify: (message, level) => notifications.push({ message, ...(level ? { level } : {}) }),
+      },
+      true,
+    );
+
+    const settings = { toolPrefix: "mcp", requestTimeoutMs: 5000, maxRetries: 0 };
+    const manager = new ServerManager(
+      {
+        settings,
+        mcpServers: {
+          srv: {
+            transport: "streamable-http",
+            url: "http://127.0.0.1:1/mcp",
+            args: [],
+            lifecycle: "lazy",
+            auth: { type: "oauth", clientId: "cid" },
+          },
+        },
+      },
+      join(logDir, "auth"),
+    );
+    const mockPi = makeMockPi();
+    const bridge = new ToolBridge(settings, mockPi);
+    const authErrors: string[] = [];
+    let resolveAuthHandled!: () => void;
+    const authHandled = new Promise<void>((resolve) => { resolveAuthHandled = resolve; });
+    bridge.setAuthErrorCallback(async (name) => {
+      authErrors.push(name);
+      try {
+        await manager.handleUnauthorizedServerError(name);
+      } finally {
+        resolveAuthHandled();
+      }
+    });
+    manager.setServerStoppedCallback((name) => bridge.deactivateServer(name));
+    manager.setToolRefreshCallback(async (name, client, options) => {
+      await bridge.refreshTools(
+        name,
+        client,
+        () => {
+          const current = manager.getServer(name);
+          return current?.client === client && current.state !== "stopped";
+        },
+        options,
+      );
+    });
+
+    let calls = 0;
+    let notifyLive: (() => void) | undefined;
+    t.mock.method(manager, "createTransport", () => {
+      const created = createInMemoryMcpTransport((_params, { reply, replyError }) => {
+        calls++;
+        if (calls === 1) {
+          queueMicrotask(() => reply({ tools: [{ name: "initial", inputSchema: { type: "object" } }] }));
+          return;
+        }
+        queueMicrotask(() => replyError(-32000, "HTTP 401 Unauthorized"));
+      });
+      notifyLive = created.notifyToolsChanged;
+      return created.transport;
+    });
+
+    try {
+      await manager.startServer("srv", process.cwd());
+      assert.equal(manager.getServer("srv")?.state, "ready");
+
+      notifyLive?.();
+      await authHandled;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      assert.deepEqual(authErrors, ["srv"]);
+      assert.equal(manager.getServer("srv")?.state, "stopped");
+      assert.ok(manager.getServer("srv")?.lastError instanceof AuthRequiredError);
+      assert.equal(
+        notifications.some((n) => /Failed to refresh tools/.test(n.message)),
+        false,
+        `unexpected duplicate toast: ${JSON.stringify(notifications)}`,
+      );
+      await debugLog.flush();
+      const logContent = await readFile(join(logDir, "pi-mcp.log"), "utf8");
+      assert.ok(
+        logContent.includes("server.tools_refresh_failed"),
+        `Expected info-level server.tools_refresh_failed diagnostic, got: ${logContent}`,
+      );
+    } finally {
+      setDiagnosticUi(null, false);
+      setDebugLog(null);
+      await debugLog.flush();
+      await manager.shutdownAll();
+      await rm(logDir, { recursive: true, force: true });
+    }
+  });
+
+  it("runInitialToolDiscovery settles immediately without a callback and skips onSettled when aborted (#345)", async () => {
+    const { runInitialToolDiscovery } = await import("../src/tool-discovery.js");
+
+    // No refresh callback, not aborted -> settles synchronously.
+    let settled = 0;
+    await runInitialToolDiscovery({
+      serverName: "srv",
+      signal: new AbortController().signal,
+      runRefresh: () => undefined,
+      consumePending: () => false,
+      onSettled: () => { settled++; },
+    });
+    assert.equal(settled, 1);
+
+    // Pre-aborted signal -> rejects with AuthCancelledError without invoking runRefresh or onSettled.
+    const preAborted = new AbortController();
+    preAborted.abort();
+    let preAbortedRuns = 0;
+    await assert.rejects(
+      () =>
+        runInitialToolDiscovery({
+          serverName: "srv",
+          signal: preAborted.signal,
+          runRefresh: async () => {
+            preAbortedRuns++;
+          },
+          consumePending: () => false,
+          onSettled: () => { settled++; },
+        }),
+      (err: unknown) => err instanceof AuthCancelledError,
+    );
+    assert.equal(preAbortedRuns, 0);
+    assert.equal(settled, 1);
+
+    // Aborted while pass 0 is in flight -> rejects with AuthCancelledError without settling or looping.
+    const midAbort = new AbortController();
+    let passes = 0;
+    let completed = 0;
+    await assert.rejects(
+      () =>
+        runInitialToolDiscovery({
+          serverName: "srv",
+          signal: midAbort.signal,
+          runRefresh: async () => {
+            passes++;
+            midAbort.abort();
+          },
+          consumePending: () => true,
+          onPassComplete: () => { completed++; },
+          onSettled: () => { settled++; },
+        }),
+      (err: unknown) => err instanceof AuthCancelledError,
+    );
+    assert.equal(passes, 1);
+    assert.equal(completed, 0);
+    assert.equal(settled, 1);
+
+    // Aborted synchronously inside onSettled -> still rejects with AuthCancelledError.
+    const settleAbort = new AbortController();
+    await assert.rejects(
+      () =>
+        runInitialToolDiscovery({
+          serverName: "srv",
+          signal: settleAbort.signal,
+          runRefresh: async () => undefined,
+          consumePending: () => false,
+          onSettled: () => { settleAbort.abort(); },
+        }),
+      (err: unknown) => err instanceof AuthCancelledError,
+    );
+  });
+
+  it("deactivates pass-0 tools when a coalesced startup follow-up pass fails terminally or requires auth (#345)", async (t) => {
+    const { mkdtemp, rm } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const authDir = await mkdtemp(join(tmpdir(), "pi-mcp-pass1-fail-"));
+
+    try {
+      for (const scenario of [
+        {
+          label: "protocol error",
+          auth: undefined,
+          pass1Error: [-32000, "Injected pass-1 protocol failure"] as const,
+          assertError: (err: unknown) => err instanceof McpError && /Injected pass-1/.test(err.message),
+        },
+        {
+          label: "oauth 401",
+          auth: { type: "oauth" as const, clientId: "cid" },
+          pass1Error: [-32000, "HTTP 401 Unauthorized on pass 1"] as const,
+          assertError: (err: unknown) => err instanceof AuthRequiredError,
+        },
+      ]) {
+        const settings = { toolPrefix: "mcp", requestTimeoutMs: 5000, maxRetries: 0 };
+        const manager = new ServerManager(
+          {
+            settings,
+            mcpServers: {
+              srv: {
+                transport: "streamable-http",
+                url: "http://127.0.0.1:1/mcp",
+                args: [],
+                lifecycle: "lazy",
+                ...(scenario.auth ? { auth: scenario.auth } : {}),
+              },
+            },
+          },
+          authDir,
+        );
+        const mockPi = makeMockPi();
+        const bridge = new ToolBridge(settings, mockPi);
+        let stoppedCalls = 0;
+        manager.setServerStoppedCallback((name) => {
+          stoppedCalls++;
+          bridge.deactivateServer(name);
+        });
+        manager.setToolRefreshCallback(async (name, client, options) => {
+          await bridge.refreshTools(
+            name,
+            client,
+            () => {
+              const current = manager.getServer(name);
+              return current?.client === client && current.state !== "stopped";
+            },
+            options,
+          );
+        });
+
+        let listCalls = 0;
+        t.mock.method(manager, "createTransport", () => {
+          const { transport } = createInMemoryMcpTransport((_params, { reply, replyError, notifyToolsChanged }) => {
+            listCalls++;
+            if (listCalls === 1) {
+              queueMicrotask(() => {
+                notifyToolsChanged();
+                reply({ tools: [{ name: "pass0_tool", inputSchema: { type: "object" } }] });
+              });
+              return;
+            }
+            queueMicrotask(() => {
+              replyError(scenario.pass1Error[0], scenario.pass1Error[1]);
+            });
+          });
+          return transport;
+        });
+
+        try {
+          await assert.rejects(() => manager.startServer("srv", process.cwd()), scenario.assertError);
+          assert.equal(listCalls, 2, `${scenario.label}: expected pass 0 + pass 1`);
+          assert.equal(manager.getServer("srv")?.state, "stopped", scenario.label);
+          assert.equal(manager.getServer("srv")?.client, null, scenario.label);
+          assert.equal(stoppedCalls, 1, `${scenario.label}: must notify onServerStopped once`);
+          assert.equal(bridge.isServerActive("srv"), false, `${scenario.label}: bridge must deactivate pass-0 tools`);
+          assert.deepEqual(mockPi.getActiveTools(), [], `${scenario.label}: pass-0 direct tools must not leak`);
+          assert.equal(
+            mockPi.tools.filter((tool) => tool.name === "mcp_srv_pass0_tool").at(-1)?.["exposure"],
+            "hidden",
+            `${scenario.label}: pass-0 tool must be hidden`,
+          );
+        } finally {
+          await manager.shutdownAll();
+        }
+      }
+    } finally {
+      await rm(authDir, { recursive: true, force: true });
+    }
+  });
+
+  it("deactivates pass-0 tools before retry backoff when a coalesced startup pass times out and reconciles cleanly on retry (#345)", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const settings = { toolPrefix: "mcp", requestTimeoutMs: 5000, maxRetries: 1 };
+    const manager = new ServerManager({
+      settings,
+      mcpServers: {
+        srv: {
+          transport: "streamable-http",
+          url: "http://127.0.0.1:1/mcp",
+          args: [],
+          lifecycle: "lazy",
+        },
+      },
+    });
+    const mockPi = makeMockPi();
+    const bridge = new ToolBridge(settings, mockPi);
+    let stoppedCalls = 0;
+    manager.setServerStoppedCallback((name) => {
+      stoppedCalls++;
+      bridge.deactivateServer(name);
+    });
+    manager.setToolRefreshCallback(async (name, client, options) => {
+      await bridge.refreshTools(
+        name,
+        client,
+        () => {
+          const current = manager.getServer(name);
+          return current?.client === client && current.state !== "stopped";
+        },
+        options,
+      );
+    });
+
+    let attempts = 0;
+    let listCalls = 0;
+    t.mock.method(manager, "createTransport", () => {
+      attempts++;
+      const currentAttempt = attempts;
+      const { transport } = createInMemoryMcpTransport((_params, { reply, replyError, notifyToolsChanged }) => {
+        listCalls++;
+        if (currentAttempt === 1 && listCalls === 1) {
+          queueMicrotask(() => {
+            notifyToolsChanged();
+            reply({ tools: [{ name: "pass0_stale", inputSchema: { type: "object" } }] });
+          });
+          return;
+        }
+        if (currentAttempt === 1 && listCalls === 2) {
+          // SDK RequestTimeout (-32001) classifies as retryable timeout.
+          queueMicrotask(() => {
+            replyError(-32001, "Request timed out on startup pass 1");
+          });
+          return;
+        }
+        queueMicrotask(() => {
+          reply({
+            tools: [
+              { name: "pass0_stale", inputSchema: { type: "object" } },
+              { name: "retry_fresh", inputSchema: { type: "object" } },
+            ],
+          });
+        });
+      });
+      return transport;
+    });
+
+    try {
+      const startPromise = manager.startServer("srv", process.cwd());
+      for (let i = 0; i < 40 && !manager.getServer("srv")?.retryTimer; i++) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      assert.ok(manager.getServer("srv")?.retryTimer, "expected server to enter retry backoff");
+      assert.equal(stoppedCalls, 1, "pass-0 tools must be deactivated before retry backoff");
+      assert.equal(bridge.isServerActive("srv"), false, "bridge must not stay active during retry backoff");
+      assert.deepEqual(mockPi.getActiveTools(), [], "no pass-0 tools may remain active during retry backoff");
+
+      // Advance retry timer and verify attempt 2 reconciles as a clean initial connect.
+      t.mock.timers.tick(1000);
+      await startPromise;
+      assert.equal(attempts, 2);
+      assert.equal(listCalls, 3);
+      assert.equal(manager.getServer("srv")?.state, "ready");
+      assert.equal(bridge.isServerActive("srv"), true);
+      assert.deepEqual(mockPi.getActiveTools(), ["mcp_srv_pass0_stale", "mcp_srv_retry_fresh"]);
+    } finally {
+      await manager.shutdownAll();
+    }
+  });
+
+  it("does not double-fire onServerStopped when stopServer() interrupts a coalesced startup pass (#345)", async (t) => {
+    const settings = { toolPrefix: "mcp", requestTimeoutMs: 5000, maxRetries: 0 };
+    const manager = new ServerManager({
+      settings,
+      mcpServers: {
+        srv: {
+          transport: "streamable-http",
+          url: "http://127.0.0.1:1/mcp",
+          args: [],
+          lifecycle: "lazy",
+        },
+      },
+    });
+    const mockPi = makeMockPi();
+    const bridge = new ToolBridge(settings, mockPi);
+    let stoppedCalls = 0;
+    manager.setServerStoppedCallback((name) => {
+      stoppedCalls++;
+      bridge.deactivateServer(name);
+    });
+    manager.setToolRefreshCallback(async (name, client, options) => {
+      await bridge.refreshTools(
+        name,
+        client,
+        () => {
+          const current = manager.getServer(name);
+          return current?.client === client && current.state !== "stopped";
+        },
+        options,
+      );
+    });
+
+    let listCalls = 0;
+    let pass1Started!: () => void;
+    const pass1InFlight = new Promise<void>((resolve) => { pass1Started = resolve; });
+    t.mock.method(manager, "createTransport", () => {
+      const { transport } = createInMemoryMcpTransport((_params, { reply, notifyToolsChanged }) => {
+        listCalls++;
+        if (listCalls === 1) {
+          queueMicrotask(() => {
+            notifyToolsChanged();
+            reply({ tools: [{ name: "pass0_tool", inputSchema: { type: "object" } }] });
+          });
+          return;
+        }
+        // Stall pass 1 so stopServer() interrupts it while in flight.
+        pass1Started();
+      });
+      return transport;
+    });
+
+    try {
+      const startPromise = manager.startServer("srv", process.cwd());
+      await pass1InFlight;
+      await manager.stopServer("srv");
+      await assert.rejects(() => startPromise, (err: unknown) => err instanceof AuthCancelledError);
+      assert.equal(stoppedCalls, 1, "onServerStopped must fire once on explicit stopServer");
+      assert.equal(bridge.isServerActive("srv"), false);
+      assert.deepEqual(mockPi.getActiveTools(), []);
+    } finally {
+      await manager.shutdownAll();
+    }
+  });
+
+  it("coalesces notifications/tools/list_changed arriving right after initialize without an extra tools/list pass (#345)", async (t) => {
+    const settings = { toolPrefix: "mcp", requestTimeoutMs: 5000, maxRetries: 0 };
+    const manager = new ServerManager({
+      settings,
+      mcpServers: {
+        srv: {
+          transport: "streamable-http",
+          url: "http://127.0.0.1:1/mcp",
+          args: [],
+          lifecycle: "lazy",
+        },
+      },
+    });
+    const mockPi = makeMockPi();
+    const bridge = new ToolBridge(settings, mockPi);
+    manager.setToolRefreshCallback(async (name, client, options) => {
+      await bridge.refreshTools(
+        name,
+        client,
+        () => {
+          const current = manager.getServer(name);
+          return current?.client === client && current.state !== "stopped";
+        },
+        options,
+      );
+    });
+
+    let listCalls = 0;
+    t.mock.method(manager, "createTransport", () => {
+      const created = createInMemoryMcpTransport((_params, { reply }) => {
+        listCalls++;
+        queueMicrotask(() => {
+          reply({ tools: [{ name: "post_init_tool", inputSchema: { type: "object" } }] });
+        });
+      });
+      const origSend = created.transport.send.bind(created.transport);
+      created.transport.send = async (message) => {
+        await origSend(message);
+        const msg = message as { method?: string };
+        if (msg.method === "notifications/initialized") {
+          // Server notifies immediately after handshake, before pass 0 sends tools/list.
+          created.notifyToolsChanged();
+        }
+      };
+      return created.transport;
+    });
+
+    try {
+      await manager.startServer("srv", process.cwd());
+      assert.equal(manager.getServer("srv")?.state, "ready");
+      assert.equal(listCalls, 1, "pass 0 clears pre-discovery pendingToolRefresh before fetching");
+      assert.deepEqual(mockPi.getActiveTools(), ["mcp_srv_post_init_tool"]);
+    } finally {
+      await manager.shutdownAll();
+    }
+  });
+});

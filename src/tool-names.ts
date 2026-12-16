@@ -8,6 +8,7 @@ import type { McpToolDefinition } from "./tool-discovery.js";
 import { compareCodePoints } from "./tool-order.js";
 
 export const MAX_TOOL_NAME_LEN = 64;
+const MAX_HASHED_TOOL_STEM_LEN = MAX_TOOL_NAME_LEN - 9;
 
 /** Built-in Pi management tool names registered outside `ToolBridge.toolOwners` (#332). */
 export const MANAGEMENT_TOOL_NAMES = {
@@ -45,6 +46,12 @@ export function sanitizeIdentifierSegment(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_]/g, "_");
 }
 
+/** Format a Pi `--tools` glob that also matches the server's truncated tool names. */
+export function formatServerToolGlob(prefix: string, serverName: string): string {
+  const stem = sanitizeIdentifierSegment(`${prefix}_${serverName}_`);
+  return `${stem.slice(0, MAX_HASHED_TOOL_STEM_LEN)}*`;
+}
+
 /** Deterministic 8-character lowercase SHA-256 hex digest used for identifier collision disambiguation. */
 export function shortSha256Hex(input: string): string {
   return createHash("sha256").update(input).digest("hex").slice(0, 8);
@@ -72,7 +79,7 @@ export function buildToolName(
   if (!forceHash && safe.length <= MAX_TOOL_NAME_LEN) {
     return safe;
   }
-  return `${safe.slice(0, MAX_TOOL_NAME_LEN - 9)}_${hash}`;
+  return `${safe.slice(0, MAX_HASHED_TOOL_STEM_LEN)}_${hash}`;
 }
 
 /** True when sanitizing the raw tool or server name loses nothing (already `[a-zA-Z0-9_]+`). */
