@@ -239,20 +239,21 @@ export function isStdoutParseError(err: unknown): boolean {
   return err instanceof SyntaxError || (err instanceof Error && err.name === "ZodError");
 }
 
-function summarizeZodIssue(issue: unknown): string | undefined {
-  if (!issue || typeof issue !== "object") return undefined;
+function summarizeZodIssue(issue: unknown): string {
+  if (!issue || typeof issue !== "object") return "";
   const { code, path, message } = issue as { code?: unknown; path?: unknown; message?: unknown };
-  const trimmed = typeof message === "string" ? message.trim() : "";
-  const pathStr = Array.isArray(path) ? path.map(String).join(".") : "";
-  if (!trimmed || (code === "invalid_union" && !pathStr)) return undefined;
+  const trimmed = typeof message === "string" ? sanitizeTerminalText(message).trim() : "";
+  const pathStr = Array.isArray(path) ? sanitizeTerminalText(path.map(String).join(".")).trim() : "";
+  if (!trimmed || (code === "invalid_union" && !pathStr)) return "";
   return [pathStr, trimmed].filter(Boolean).join(": ");
 }
 
 function formatZodParseErrorMessage(err: Error): string {
   const issues = (err as { issues?: unknown }).issues;
-  const detail = Array.isArray(issues)
+  const rawDetail = Array.isArray(issues)
     ? summarizeZodIssue(issues[0])
     : err.message.trim().replace(/^\[[\s\S]*$/, "");
+  const detail = sanitizeTerminalText(rawDetail).trim();
   return detail ? sanitizeTerminalText(`Invalid JSON-RPC message (${detail})`) : ZOD_DEFAULT_SUMMARY;
 }
 
@@ -302,7 +303,7 @@ function extractStdioStdoutParseError(input: PlanStdioStdoutParseErrorInput): Er
  * Returns `null` when the error is stale/aborted, from a non-stdio transport, not a
  * `SyntaxError`/`ZodError`, a notification-handler error, or past the per-connection cap.
  *
- * WHY: Short-circuits on transport and error type before stringifying/sanitizing `error`,
+ * WHY: Short-circuits on cap, transport, and error type before stringifying/sanitizing `error`,
  * and excludes only anchored `isNotificationHandlerError` (not unanchored
  * `isNonFatalClientError`, whose `/unknown token/i` pattern would silently drop a real
  * stdout line quoting `"unknown token"` inside a `SyntaxError`).
@@ -310,10 +311,11 @@ function extractStdioStdoutParseError(input: PlanStdioStdoutParseErrorInput): Er
 export function planStdioStdoutParseError(
   input: PlanStdioStdoutParseErrorInput,
 ): StdioStdoutParseErrorPlan | null {
-  const err = extractStdioStdoutParseError(input);
   const limit = input.maxErrors ?? MAX_STDIO_STDOUT_PARSE_ERRORS;
   const recorded = input.recordedCount ?? 0;
-  if (!err || recorded > limit) return null;
+  if (recorded > limit) return null;
+  const err = extractStdioStdoutParseError(input);
+  if (!err) return null;
 
   const nextCount = recorded + 1;
   if (recorded === limit) {

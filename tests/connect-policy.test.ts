@@ -331,9 +331,24 @@ describe("stdio stdout parse-error policy helpers (#349)", () => {
       "Invalid JSON-RPC message (valid JSON, not a JSON-RPC 2.0 frame)",
     );
 
+    const ansiOnlyIssue = Object.assign(new Error("[]"), {
+      name: "ZodError",
+      issues: [{ code: "custom", path: ["jsonrpc"], message: "\x1b[31m\x1b[0m" }],
+    });
+    assert.equal(
+      formatStdoutParseErrorMessage(ansiOnlyIssue),
+      "Invalid JSON-RPC message (valid JSON, not a JSON-RPC 2.0 frame)",
+    );
+
     const noIssuesJsonArray = Object.assign(new Error("[\n  {}\n]"), { name: "ZodError" });
     assert.equal(
       formatStdoutParseErrorMessage(noIssuesJsonArray),
+      "Invalid JSON-RPC message (valid JSON, not a JSON-RPC 2.0 frame)",
+    );
+
+    const noIssuesAnsiOnly = Object.assign(new Error("\x1b[31m\x1b[0m"), { name: "ZodError" });
+    assert.equal(
+      formatStdoutParseErrorMessage(noIssuesAnsiOnly),
       "Invalid JSON-RPC message (valid JSON, not a JSON-RPC 2.0 frame)",
     );
 
@@ -354,7 +369,7 @@ describe("stdio stdout parse-error policy helpers (#349)", () => {
     assert.equal(formatClientErrorMessage("plain \u009b2J text"), "plain  text");
   });
 
-  it("short-circuits non-stdio transports, stale clients, non-parse errors, and notification errors before reading error.message", () => {
+  it("short-circuits past-cap errors, non-stdio transports, stale clients, non-parse errors, and notification errors before reading error.message", () => {
     let messageReads = 0;
     const hostileError = new SyntaxError("initial");
     Object.defineProperty(hostileError, "message", {
@@ -363,6 +378,17 @@ describe("stdio stdout parse-error policy helpers (#349)", () => {
         return "unexpected read";
       },
     });
+
+    assert.equal(
+      planStdioStdoutParseError({
+        serverName: "noisy",
+        transport: "stdio",
+        error: hostileError,
+        recordedCount: 3,
+        maxErrors: 2,
+      }),
+      null,
+    );
 
     for (const transport of ["sse", "streamable-http"] as const) {
       assert.equal(

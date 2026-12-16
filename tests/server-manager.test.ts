@@ -3827,4 +3827,42 @@ describe("stdio stdout parse errors (#349)", () => {
       await manager.shutdownAll();
     }
   });
+
+  it("preserves recorded [stdout] parse error when a non-newline banner corrupts the initialize frame and connect times out", async () => {
+    const manager = new ServerManager({
+      settings: { toolPrefix: "mcp", requestTimeoutMs: 1200, maxRetries: 0 },
+      mcpServers: {
+        "banner-timeout": {
+          command: process.execPath,
+          args: [
+            "-e",
+            [
+              'process.stdout.write("Starting MCP server...");',
+              'process.stdin.once("data", () => {',
+              '  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: 0, result: {} }) + "\\n");',
+              "});",
+              "setInterval(() => {}, 1000);",
+            ].join(" "),
+          ],
+          transport: "stdio",
+          lifecycle: "lazy",
+        },
+      },
+    });
+
+    try {
+      await assert.rejects(
+        () => manager.startServer("banner-timeout", process.cwd()),
+        /timed out/i,
+      );
+      const srv = manager.getServer("banner-timeout");
+      assert.equal(srv?.state, "stopped");
+      assert.match(
+        manager.getServerLogs("banner-timeout"),
+        /\[stdout\] Non-JSON-RPC output: Unexpected token.*Starting M/,
+      );
+    } finally {
+      await manager.shutdownAll();
+    }
+  });
 });
