@@ -6,6 +6,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.16.18] - 2026-12-16
+
 ### Fixed
 - Draft-04 / OpenAPI 3.0 boolean `exclusiveMinimum: true` / `exclusiveMaximum: true` paired with `minimum` / `maximum` now convert to numeric exclusive bounds instead of dropping the flag, so boundary values are rejected locally and `codemode` declarations show `@exclusiveMinimum` / `@exclusiveMaximum` (#347).
 
