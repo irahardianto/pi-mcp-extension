@@ -6,6 +6,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- Draft-04 / OpenAPI 3.0 boolean `exclusiveMinimum: true` / `exclusiveMaximum: true` paired with `minimum` / `maximum` now convert to numeric exclusive bounds instead of dropping the flag, so boundary values are rejected locally and `codemode` declarations show `@exclusiveMinimum` / `@exclusiveMaximum` (#347).
+
 ## [1.16.17] - 2026-12-16
 
 ### Fixed
@@ -25,7 +28,6 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 - `/mcp`, `/mcp <name>`, `/mcp:start`, `/mcp:stop`, `/mcp:resources`, and `/mcp:auth` now write sanitized, multi-line-preserving output to `stderr` when no UI is active (`pi -p` / `--mode json`) instead of discarding it, and headless `/mcp:auth` (including `--reset`) immediately reports that interactive authorization requires an interactive Pi session (#351).
-- Draft-04 / OpenAPI 3.0 boolean `exclusiveMinimum: true` / `exclusiveMaximum: true` paired with `minimum` / `maximum` now convert to a numeric exclusive bound instead of dropping the bound, so boundary values are rejected locally and `codemode` declarations show `@exclusiveMinimum` (#347).
 
 ## [1.16.13] - 2026-12-11
 

@@ -828,6 +828,68 @@ describe("fuzz: orderUnionMembers & convertJsonSchemaToTypebox", () => {
       testOptions(),
     );
   });
+
+  it("convertJsonSchemaToTypebox translates Draft-04 boolean exclusive bounds cleanly and enforces boundary semantics (#347)", () => {
+    const boundArb = fc.option(fc.integer({ min: -1000, max: 1000 }), { nil: undefined });
+    const flagArb = fc.oneof(
+      fc.constant(undefined),
+      fc.boolean(),
+      fc.integer({ min: -1000, max: 1000 }),
+    );
+
+    fc.assert(
+      fc.property(
+        fc.constantFrom("number", "integer"),
+        boundArb,
+        flagArb,
+        boundArb,
+        flagArb,
+        (numType, minimum, exclusiveMinimum, maximum, exclusiveMaximum) => {
+          const schema: Record<string, unknown> = { type: numType };
+          if (minimum !== undefined) schema["minimum"] = minimum;
+          if (exclusiveMinimum !== undefined) schema["exclusiveMinimum"] = exclusiveMinimum;
+          if (maximum !== undefined) schema["maximum"] = maximum;
+          if (exclusiveMaximum !== undefined) schema["exclusiveMaximum"] = exclusiveMaximum;
+          const snapshot = { ...schema };
+
+          const converted = convertJsonSchemaToTypebox(schema) as Record<string, unknown>;
+          assert.deepEqual(schema, snapshot, "Input schema must not be mutated");
+
+          // Converted schema never leaks boolean or undefined bound properties
+          for (const key of ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"]) {
+            if (Object.hasOwn(converted, key)) {
+              assert.equal(typeof converted[key], "number", `Expected numeric ${key}`);
+            }
+          }
+
+          if (exclusiveMinimum === true && minimum !== undefined) {
+            assert.equal(converted["exclusiveMinimum"], minimum);
+            assert.equal(Object.hasOwn(converted, "minimum"), false);
+          } else if (typeof exclusiveMinimum === "boolean") {
+            assert.equal(Object.hasOwn(converted, "exclusiveMinimum"), false);
+            assert.equal(converted["minimum"], minimum);
+          }
+
+          if (exclusiveMaximum === true && maximum !== undefined) {
+            assert.equal(converted["exclusiveMaximum"], maximum);
+            assert.equal(Object.hasOwn(converted, "maximum"), false);
+          } else if (typeof exclusiveMaximum === "boolean") {
+            assert.equal(Object.hasOwn(converted, "exclusiveMaximum"), false);
+            assert.equal(converted["maximum"], maximum);
+          }
+
+          const validator = Compile(converted);
+          if (exclusiveMinimum === true && minimum !== undefined) {
+            assert.equal(validator.Check(minimum), false);
+          }
+          if (exclusiveMaximum === true && maximum !== undefined) {
+            assert.equal(validator.Check(maximum), false);
+          }
+        },
+      ),
+      testOptions(),
+    );
+  });
 });
 
 // ─── Suite 6: buildToolName ───────────────────────────────────────────────────
