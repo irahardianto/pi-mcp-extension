@@ -6,6 +6,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- Preserve `patternProperties` (filtering non-`/u` regex keys safely and dropping sibling `additionalProperties` restrictions when an uncompilable pattern was omitted), boolean JSON Schemas (`false` / `true` in root, properties, `items`, `prefixItems`, and `$ref` targets), non-primitive `const` / `enum` values, empty `enum: []`, JSON Schema 2020-12 `$ref` sibling keywords, `not`, `propertyNames`, and `dependentRequired` during TypeBox conversion so valid dynamic-key tool calls are not falsely rejected and validation constraints are enforced locally and rendered cleanly in `codemode` (#347).
+
 ## [1.16.18] - 2026-12-16
 
 ### Fixed
