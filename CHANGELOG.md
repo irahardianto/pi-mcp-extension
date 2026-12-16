@@ -6,6 +6,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.16.17] - 2026-12-16
+
 ### Fixed
 - Use server-specific `--tools` hints for filtered indirect MCP tools, and omit discovery warnings when Pi has no tools registered (#340).
 
