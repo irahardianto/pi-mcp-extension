@@ -10,7 +10,12 @@ import assert from "node:assert/strict";
 import {
   classifyClientError,
   classifyConnectFailure,
+  formatClientErrorMessage,
+  formatStdoutParseErrorMessage,
   isNonRetryableStdioSpawnError,
+  isStdoutParseError,
+  MAX_STDIO_STDOUT_PARSE_ERRORS,
+  planStdioStdoutParseError,
 } from "../src/connect-policy.js";
 
 describe("classifyClientError — benign JSON-RPC noise", () => {
@@ -262,3 +267,224 @@ describe("isNonRetryableStdioSpawnError and classifyConnectFailure (#335)", () =
     assert.ok(plainAction.kind === "fail" && plainAction.error instanceof Error);
   });
 });
+
+describe("stdio stdout parse-error policy helpers (#349)", () => {
+  it("detects SyntaxError and ZodError via isStdoutParseError and rejects non-parse values", async () => {
+    const { deserializeMessage } = await import("@modelcontextprotocol/sdk/shared/stdio.js");
+    let sdkZodError: unknown;
+    try {
+      deserializeMessage('{"hello":"world"}');
+    } catch (err) {
+      sdkZodError = err;
+    }
+
+    assert.equal(isStdoutParseError(new SyntaxError("Unexpected token")), true);
+    assert.equal(isStdoutParseError(sdkZodError), true);
+    assert.equal(isStdoutParseError(Object.assign(new Error("bad frame"), { name: "ZodError" })), true);
+
+    assert.equal(isStdoutParseError(new Error("write EPIPE")), false);
+    assert.equal(isStdoutParseError(Object.assign(new Error("spawn ENOENT"), { code: "ENOENT" })), false);
+    assert.equal(isStdoutParseError(new Error("unknown message ID: 4")), false);
+    assert.equal(isStdoutParseError("SyntaxError"), false);
+    assert.equal(isStdoutParseError(null), false);
+    assert.equal(isStdoutParseError(undefined), false);
+    assert.equal(isStdoutParseError({ name: "ZodError", message: "fake" }), false);
+  });
+
+  it("summarizes ZodError concisely and sanitizes SyntaxError messages", async () => {
+    const { deserializeMessage } = await import("@modelcontextprotocol/sdk/shared/stdio.js");
+    let sdkZodError!: Error;
+    try {
+      deserializeMessage('{"hello":"world"}');
+    } catch (err) {
+      sdkZodError = err as Error;
+    }
+
+    const sdkSummary = formatStdoutParseErrorMessage(sdkZodError);
+    assert.equal(sdkSummary, "Invalid JSON-RPC message (valid JSON, not a JSON-RPC 2.0 frame)");
+    assert.ok(!sdkSummary.includes('"invalid_union"'));
+
+    const withPath = Object.assign(new Error("[]"), {
+      name: "ZodError",
+      issues: [{ code: "invalid_type", path: ["jsonrpc"], message: 'Expected "2.0"' }],
+    });
+    assert.equal(
+      formatStdoutParseErrorMessage(withPath),
+      'Invalid JSON-RPC message (jsonrpc: Expected "2.0")',
+    );
+
+    const withoutPath = Object.assign(new Error("[]"), {
+      name: "ZodError",
+      issues: [{ code: "custom", path: [], message: "\x1b[31mMissing method\x1b[0m" }],
+    });
+    assert.equal(formatStdoutParseErrorMessage(withoutPath), "Invalid JSON-RPC message (Missing method)");
+
+    const emptyIssues = Object.assign(new Error("[]"), { name: "ZodError", issues: [] });
+    assert.equal(
+      formatStdoutParseErrorMessage(emptyIssues),
+      "Invalid JSON-RPC message (valid JSON, not a JSON-RPC 2.0 frame)",
+    );
+
+    const nullIssue = Object.assign(new Error("[]"), { name: "ZodError", issues: [null] });
+    assert.equal(
+      formatStdoutParseErrorMessage(nullIssue),
+      "Invalid JSON-RPC message (valid JSON, not a JSON-RPC 2.0 frame)",
+    );
+
+    const noIssuesJsonArray = Object.assign(new Error("[\n  {}\n]"), { name: "ZodError" });
+    assert.equal(
+      formatStdoutParseErrorMessage(noIssuesJsonArray),
+      "Invalid JSON-RPC message (valid JSON, not a JSON-RPC 2.0 frame)",
+    );
+
+    const noIssuesText = Object.assign(new Error("custom validation failure"), { name: "ZodError" });
+    assert.equal(
+      formatStdoutParseErrorMessage(noIssuesText),
+      "Invalid JSON-RPC message (custom validation failure)",
+    );
+
+    assert.equal(
+      formatStdoutParseErrorMessage(new SyntaxError("Unexpected token \x1b[31mX\x1b[0m\u009b2J")),
+      "Unexpected token X",
+    );
+    assert.equal(formatStdoutParseErrorMessage(new SyntaxError("   ")), "Malformed JSON");
+    assert.equal(formatStdoutParseErrorMessage(new SyntaxError("\x1b[31m\x1b[0m")), "Malformed JSON");
+
+    assert.equal(formatClientErrorMessage(new Error("\x1b[31mboom\x1b[0m")), "boom");
+    assert.equal(formatClientErrorMessage("plain \u009b2J text"), "plain  text");
+  });
+
+  it("short-circuits non-stdio transports, stale clients, non-parse errors, and notification errors before reading error.message", () => {
+    let messageReads = 0;
+    const hostileError = new SyntaxError("initial");
+    Object.defineProperty(hostileError, "message", {
+      get() {
+        messageReads++;
+        return "unexpected read";
+      },
+    });
+
+    for (const transport of ["sse", "streamable-http"] as const) {
+      assert.equal(
+        planStdioStdoutParseError({
+          serverName: "remote",
+          transport,
+          error: hostileError,
+          recordedCount: 0,
+        }),
+        null,
+      );
+    }
+
+    assert.equal(
+      planStdioStdoutParseError({
+        serverName: "srv",
+        transport: "stdio",
+        error: hostileError,
+        recordedCount: 0,
+        aborted: true,
+      }),
+      null,
+    );
+    assert.equal(
+      planStdioStdoutParseError({
+        serverName: "srv",
+        transport: "stdio",
+        error: hostileError,
+        recordedCount: 0,
+        isCurrentClient: false,
+      }),
+      null,
+    );
+    assert.equal(messageReads, 0, "short-circuit must not read error.message on skipped paths");
+
+    assert.equal(
+      planStdioStdoutParseError({
+        serverName: "srv",
+        transport: "stdio",
+        error: new Error("write EPIPE"),
+        recordedCount: 0,
+      }),
+      null,
+    );
+    assert.equal(
+      planStdioStdoutParseError({
+        serverName: "srv",
+        transport: "stdio",
+        error: "not-an-error",
+        recordedCount: 0,
+      }),
+      null,
+    );
+    assert.equal(
+      planStdioStdoutParseError({
+        serverName: "srv",
+        transport: "stdio",
+        error: new SyntaxError("Uncaught error in notification handler: bad params"),
+        recordedCount: 0,
+      }),
+      null,
+    );
+  });
+
+  it("does not drop a stdout SyntaxError whose quoted stdout text contains protocol-noise phrases like 'unknown token'", () => {
+    const plan = planStdioStdoutParseError({
+      serverName: "srv",
+      transport: "stdio",
+      error: new SyntaxError('Unexpected token \'E\', "Error: unknown token in config" is not valid JSON'),
+      recordedCount: undefined,
+    });
+    assert.ok(plan !== null);
+    assert.equal(plan.nextCount, 1);
+    assert.equal(plan.suppressed, false);
+    assert.match(plan.stderrLine, /^\[stdout\] Non-JSON-RPC output: Unexpected token/);
+    assert.deepEqual(plan.fields, { transport: "stdio" });
+  });
+
+  it("enforces the per-connection cap with a single suppression line", () => {
+    assert.equal(MAX_STDIO_STDOUT_PARSE_ERRORS, 20);
+    const err = new SyntaxError('Unexpected token \'h\', "hello" is not valid JSON');
+
+    const beforeCap = planStdioStdoutParseError({
+      serverName: "noisy",
+      transport: "stdio",
+      error: err,
+      recordedCount: 1,
+      maxErrors: 2,
+    });
+    assert.ok(beforeCap !== null);
+    assert.equal(beforeCap.nextCount, 2);
+    assert.equal(beforeCap.suppressed, false);
+    assert.equal(beforeCap.stderrLine, `[stdout] Non-JSON-RPC output: ${err.message}`);
+
+    const atCap = planStdioStdoutParseError({
+      serverName: "noisy",
+      transport: "stdio",
+      error: err,
+      recordedCount: 2,
+      maxErrors: 2,
+    });
+    assert.ok(atCap !== null);
+    assert.equal(atCap.nextCount, 3);
+    assert.equal(atCap.suppressed, true);
+    assert.equal(
+      atCap.stderrLine,
+      "[stdout] Additional non-JSON-RPC stdout output suppressed (limit 2 reached)",
+    );
+    assert.equal(
+      atCap.diagnosticMessage,
+      "Server noisy [stdout] Additional non-JSON-RPC stdout output suppressed (limit 2 reached)",
+    );
+    assert.deepEqual(atCap.fields, { transport: "stdio", count: 2 });
+
+    const pastCap = planStdioStdoutParseError({
+      serverName: "noisy",
+      transport: "stdio",
+      error: err,
+      recordedCount: 3,
+      maxErrors: 2,
+    });
+    assert.equal(pastCap, null);
+  });
+});
+

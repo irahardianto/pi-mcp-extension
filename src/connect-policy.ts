@@ -7,6 +7,9 @@
  *     (`isCancellationError`)
  *   - Pure `client.onerror` stream/JSON-RPC error classification (`classifyClientError`,
  *     `isNonFatalClientError`, `isNotificationHandlerError`)
+ *   - Pure stdio stdout JSON-RPC parse-error detection, formatting, and per-connection cap
+ *     (`isStdoutParseError`, `formatStdoutParseErrorMessage`, `planStdioStdoutParseError`,
+ *     `formatClientErrorMessage`, `MAX_STDIO_STDOUT_PARSE_ERRORS`)
  *   - Fixed retry backoff schedule (`RETRY_DELAYS_MS`)
  *   - Connect-failure classification into retry, auth-required, fast-fail, give-up, or cancelled (`classifyConnectFailure`)
  */
@@ -14,6 +17,7 @@
 import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
 import { McpError, AuthCancelledError, AuthRequiredError } from "./errors.js";
 import type { ServerConfig } from "./config.js";
+import { sanitizeTerminalText } from "./terminal-text.js";
 
 function isHttpStatusCodeUnauthorized(numericCode: number, error: unknown): boolean {
   if (numericCode === 401) return true;
@@ -222,6 +226,11 @@ export function isNonFatalClientError(rawMsg: string): boolean {
   );
 }
 
+/** Maximum recorded stdio stdout JSON-RPC parse errors per connection attempt. */
+export const MAX_STDIO_STDOUT_PARSE_ERRORS = 20;
+
+const ZOD_DEFAULT_SUMMARY = "Invalid JSON-RPC message (valid JSON, not a JSON-RPC 2.0 frame)";
+
 /**
  * Whether an error is a JSON-RPC parse failure: the SDK's `JSON.parse` (`SyntaxError`) or its
  * message schema check (`ZodError`), both raised while reading a line of the child's stdout.
@@ -230,12 +239,108 @@ export function isStdoutParseError(err: unknown): boolean {
   return err instanceof SyntaxError || (err instanceof Error && err.name === "ZodError");
 }
 
+function summarizeZodIssue(issue: unknown): string | undefined {
+  if (!issue || typeof issue !== "object") return undefined;
+  const { code, path, message } = issue as { code?: unknown; path?: unknown; message?: unknown };
+  const trimmed = typeof message === "string" ? message.trim() : "";
+  const pathStr = Array.isArray(path) ? path.map(String).join(".") : "";
+  if (!trimmed || (code === "invalid_union" && !pathStr)) return undefined;
+  return [pathStr, trimmed].filter(Boolean).join(": ");
+}
+
+function formatZodParseErrorMessage(err: Error): string {
+  const issues = (err as { issues?: unknown }).issues;
+  const detail = Array.isArray(issues)
+    ? summarizeZodIssue(issues[0])
+    : err.message.trim().replace(/^\[[\s\S]*$/, "");
+  return detail ? sanitizeTerminalText(`Invalid JSON-RPC message (${detail})`) : ZOD_DEFAULT_SUMMARY;
+}
+
 /**
- * Whether a stdio `client.onerror` should be recorded as stdout output: a parse failure that is
- * not a non-fatal notification or protocol error (`text` is its sanitized message).
+ * Format a stdio stdout parse error (`SyntaxError` or `ZodError`) into a concise,
+ * terminal-sanitized description.
+ *
+ * WHY: `JSONRPCMessageSchema.parse` rejects valid non-JSON-RPC JSON with a multi-KB
+ * pretty-printed `ZodError` union dump; summarize it to a single readable line instead
+ * of truncating 500 characters of indented brackets.
  */
-export function isRecordableStdioStdoutError(transport: TransportType, err: unknown, text: string): boolean {
-  return transport === "stdio" && isStdoutParseError(err) && !isNonFatalClientError(text);
+export function formatStdoutParseErrorMessage(err: Error): string {
+  if (err.name === "ZodError") return formatZodParseErrorMessage(err);
+  return sanitizeTerminalText(err.message).trim() || "Malformed JSON";
+}
+
+export interface PlanStdioStdoutParseErrorInput {
+  serverName: string;
+  transport: TransportType;
+  error: unknown;
+  recordedCount: number | undefined;
+  aborted?: boolean | undefined;
+  isCurrentClient?: boolean | undefined;
+  maxErrors?: number | undefined;
+}
+
+export interface StdioStdoutParseErrorPlan {
+  nextCount: number;
+  stderrLine: string;
+  diagnosticMessage: string;
+  fields: { transport: "stdio"; count?: number | undefined };
+  suppressed: boolean;
+}
+
+function extractStdioStdoutParseError(input: PlanStdioStdoutParseErrorInput): Error | null {
+  if (input.aborted || input.isCurrentClient === false || input.transport !== "stdio") {
+    return null;
+  }
+  if (!isStdoutParseError(input.error)) return null;
+  const err = input.error as Error;
+  return isNotificationHandlerError(err.message) ? null : err;
+}
+
+/**
+ * Decide whether and how to record a stdio `client.onerror` stdout JSON-RPC parse error.
+ *
+ * Returns `null` when the error is stale/aborted, from a non-stdio transport, not a
+ * `SyntaxError`/`ZodError`, a notification-handler error, or past the per-connection cap.
+ *
+ * WHY: Short-circuits on transport and error type before stringifying/sanitizing `error`,
+ * and excludes only anchored `isNotificationHandlerError` (not unanchored
+ * `isNonFatalClientError`, whose `/unknown token/i` pattern would silently drop a real
+ * stdout line quoting `"unknown token"` inside a `SyntaxError`).
+ */
+export function planStdioStdoutParseError(
+  input: PlanStdioStdoutParseErrorInput,
+): StdioStdoutParseErrorPlan | null {
+  const err = extractStdioStdoutParseError(input);
+  const limit = input.maxErrors ?? MAX_STDIO_STDOUT_PARSE_ERRORS;
+  const recorded = input.recordedCount ?? 0;
+  if (!err || recorded > limit) return null;
+
+  const nextCount = recorded + 1;
+  if (recorded === limit) {
+    const stderrLine = `[stdout] Additional non-JSON-RPC stdout output suppressed (limit ${limit} reached)`;
+    return {
+      nextCount,
+      stderrLine,
+      diagnosticMessage: `Server ${input.serverName} ${stderrLine}`,
+      fields: { transport: "stdio", count: limit },
+      suppressed: true,
+    };
+  }
+
+  const detail = formatStdoutParseErrorMessage(err);
+  const stderrLine = `[stdout] Non-JSON-RPC output: ${detail}`;
+  return {
+    nextCount,
+    stderrLine,
+    diagnosticMessage: `Server ${input.serverName} ${stderrLine}`,
+    fields: { transport: "stdio" },
+    suppressed: false,
+  };
+}
+
+/** Sanitized single-line message text of a client/transport error, for diagnostics. */
+export function formatClientErrorMessage(err: unknown): string {
+  return sanitizeTerminalText(clientErrorMessage(err));
 }
 
 export type TransportType = ServerConfig["transport"];

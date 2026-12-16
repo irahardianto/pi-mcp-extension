@@ -3437,7 +3437,78 @@ describe("notifications/tools/list_changed startup coalescing and superseded ref
 });
 
 describe("stdio stdout parse errors (#349)", () => {
-  it("records a non-JSON stdout line skipped during the handshake in stderrLog", async (t) => {
+  interface FakeStdioTransport {
+    onerror: ((err: unknown) => void) | undefined;
+    onclose: (() => void) | undefined;
+    onmessage: ((msg: unknown) => void) | undefined;
+    start(): Promise<void>;
+    send(msg: { id?: string | number; method?: string; params?: { protocolVersion?: string } }): Promise<void>;
+    close(): Promise<void>;
+  }
+
+  function createFakeStdioTransport(options: {
+    serverName: string;
+    handshakeErrors?: unknown[];
+    failAfterErrors?: Error | "close";
+  }): FakeStdioTransport {
+    let emitted = false;
+    return {
+      onerror: undefined,
+      onclose: undefined,
+      onmessage: undefined,
+      async start() {},
+      async send(msg) {
+        if (msg.id === undefined || msg.method === undefined) return;
+        if (!emitted && options.handshakeErrors) {
+          emitted = true;
+          for (const err of options.handshakeErrors) {
+            this.onerror?.(err);
+          }
+        }
+        if (options.failAfterErrors === "close") {
+          queueMicrotask(() => this.onclose?.());
+          return;
+        }
+        if (options.failAfterErrors) {
+          throw options.failAfterErrors;
+        }
+        const result =
+          msg.method === "initialize"
+            ? {
+                protocolVersion: msg.params?.protocolVersion,
+                capabilities: {},
+                serverInfo: { name: options.serverName, version: "1.0.0" },
+              }
+            : msg.method === "tools/list"
+              ? { tools: [] }
+              : {};
+        queueMicrotask(() => this.onmessage?.({ jsonrpc: "2.0", id: msg.id, result }));
+      },
+      async close() {
+        this.onclose?.();
+      },
+    };
+  }
+
+  async function connectWithHandshakeErrors(t: TestContext, errors: unknown[]): Promise<string[]> {
+    const manager = new ServerManager({
+      settings: { toolPrefix: "mcp", requestTimeoutMs: 5000, maxRetries: 0 },
+      mcpServers: {
+        "noisy-srv": { command: "unused-noisy-srv-349", args: [], transport: "stdio", lifecycle: "lazy" },
+      },
+    });
+    t.mock.method(manager, "createTransport", () =>
+      createFakeStdioTransport({ serverName: "noisy-srv", handshakeErrors: errors }) as unknown as Transport,
+    );
+    try {
+      await manager.startServer("noisy-srv", process.cwd());
+      return manager.getServer("noisy-srv")?.stderrLog ?? [];
+    } finally {
+      await manager.shutdownAll();
+    }
+  }
+
+  it("records a pre-ready non-JSON stdout banner in stderrLog while still reaching ready", async (t) => {
     const manager = new ServerManager({
       settings: { toolPrefix: "mcp", requestTimeoutMs: 5000, maxRetries: 0 },
       mcpServers: {
@@ -3450,106 +3521,310 @@ describe("stdio stdout parse errors (#349)", () => {
       },
     });
 
-    // Fake stdio transport: the SDK skips a non-JSON stdout line by reporting it via onerror,
-    // then continues with valid JSON-RPC frames.
-    t.mock.method(manager, "createTransport", () => {
-      let onmessage: ((msg: unknown) => void) | undefined;
-      const transport = {
-        onerror: undefined as ((err: Error) => void) | undefined,
-        onclose: undefined as (() => void) | undefined,
-        onmessage: undefined as ((msg: unknown) => void) | undefined,
-        async start() {
-          onmessage = this.onmessage;
-        },
-        async send(msg: { id?: string | number; method?: string; params?: { protocolVersion?: string } }) {
-          if (msg.id === undefined || msg.method === undefined) return;
-          this.onerror?.(new SyntaxError('Unexpected token \'d\', "dotenv@17 injecting env" is not valid JSON'));
-          const result =
-            msg.method === "initialize"
-              ? {
-                  protocolVersion: msg.params?.protocolVersion,
-                  capabilities: {},
-                  serverInfo: { name: "banner-srv", version: "1.0.0" },
-                }
-              : msg.method === "tools/list"
-                ? { tools: [] }
-                : {};
-          queueMicrotask(() => onmessage?.({ jsonrpc: "2.0", id: msg.id, result }));
-        },
-        async close() {
-          this.onclose?.();
-        },
-      };
-      return transport as unknown as Transport;
-    });
+    t.mock.method(manager, "createTransport", () =>
+      createFakeStdioTransport({
+        serverName: "banner-srv",
+        handshakeErrors: [
+          new SyntaxError('Unexpected token \'d\', "[dotenv@17.0.0] injecting env" is not valid JSON'),
+        ],
+      }) as unknown as Transport,
+    );
 
     try {
       await manager.startServer("banner-srv", process.cwd());
       const srv = manager.getServer("banner-srv");
       assert.equal(srv?.state, "ready");
-      assert.match(srv?.stderrLog.join("\n") ?? "", /stdout: .*Unexpected token/);
+      assert.match(
+        srv?.stderrLog.join("\n") ?? "",
+        /\[stdout\] Non-JSON-RPC output: Unexpected token 'd', "\[dotenv@17\.0\.0\] injecting env"/,
+      );
     } finally {
       await manager.shutdownAll();
     }
   });
 
-  /** Connects a stdio server whose fake transport reports `errors` during the handshake. */
-  async function connectWithHandshakeErrors(t: TestContext, errors: unknown[]): Promise<string[]> {
+  it("records post-ready stdout parse errors (including messages mentioning 'unknown token') without triggering recovery", async (t) => {
     const manager = new ServerManager({
       settings: { toolPrefix: "mcp", requestTimeoutMs: 5000, maxRetries: 0 },
       mcpServers: {
-        "noisy-srv": { command: "unused-noisy-srv-349", args: [], transport: "stdio", lifecycle: "lazy" },
+        "ready-srv": { command: "unused-ready-srv-349", args: [], transport: "stdio", lifecycle: "lazy" },
       },
     });
+    let transport!: FakeStdioTransport;
+    let createCount = 0;
     t.mock.method(manager, "createTransport", () => {
-      const transport = {
-        onerror: undefined as ((err: unknown) => void) | undefined,
-        onclose: undefined as (() => void) | undefined,
-        onmessage: undefined as ((msg: unknown) => void) | undefined,
-        async start() {},
-        async send(msg: { id?: string | number; method?: string; params?: { protocolVersion?: string } }) {
-          if (msg.id === undefined || msg.method === undefined) return;
-          for (const err of errors) this.onerror?.(err);
-          const result =
-            msg.method === "initialize"
-              ? { protocolVersion: msg.params?.protocolVersion, capabilities: {}, serverInfo: { name: "noisy-srv", version: "1.0.0" } }
-              : msg.method === "tools/list"
-                ? { tools: [] }
-                : {};
-          queueMicrotask(() => this.onmessage?.({ jsonrpc: "2.0", id: msg.id, result }));
-        },
-        async close() {
-          this.onclose?.();
-        },
-      };
+      createCount++;
+      transport = createFakeStdioTransport({ serverName: "ready-srv" });
       return transport as unknown as Transport;
     });
+
     try {
-      await manager.startServer("noisy-srv", process.cwd());
-      return manager.getServer("noisy-srv")?.stderrLog ?? [];
+      await manager.startServer("ready-srv", process.cwd());
+      const srv = manager.getServer("ready-srv");
+      assert.equal(srv?.state, "ready");
+      const initialClient = srv?.client;
+
+      transport.onerror?.(new SyntaxError('Unexpected token \'l\', "late debug line" is not valid JSON'));
+      transport.onerror?.(
+        new SyntaxError('Unexpected token \'E\', "Error: unknown token in config" is not valid JSON'),
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+
+      assert.equal(srv?.state, "ready");
+      assert.equal(srv?.client, initialClient, "must not tear down or replace the live client");
+      assert.equal(createCount, 1, "must not trigger background _recover()");
+      const joined = srv?.stderrLog.join("\n") ?? "";
+      assert.match(joined, /\[stdout\] Non-JSON-RPC output: .*late debug line/);
+      assert.match(joined, /\[stdout\] Non-JSON-RPC output: .*unknown token in config/);
     } finally {
       await manager.shutdownAll();
     }
-  }
+  });
 
-  it("sanitizes terminal control sequences in a recorded stdout parse error", async (t) => {
-    const log = await connectWithHandshakeErrors(t, [
-      new SyntaxError("Unexpected token \u001b[31mX\u001b[0m\u009b2J in JSON"),
+  it("sanitizes ANSI/C1 control sequences and redacts secrets in both stderrLog and DebugLog without TUI toasts", async (t) => {
+    const { mkdtemp, rm, readFile } = await import("node:fs/promises");
+    const { tmpdir } = await import("node:os");
+    const { DebugLog, getDebugLog, setDebugLog, setDiagnosticUi } = await import("../src/debug-log.js");
+
+    const dir = await mkdtemp(join(tmpdir(), "pi-mcp-stdout-349-"));
+    const prevLog = getDebugLog();
+    const debugLog = new DebugLog(dir);
+    const notifications: Array<{ message: string; level: string }> = [];
+    setDebugLog(debugLog);
+    setDiagnosticUi(
+      {
+        notify(message, level) {
+          notifications.push({ message, level });
+        },
+      },
+      true,
+    );
+
+    const sampleApiKey = "s3cr3t-VALUE";
+    const sampleBearer = "tok-SECRET-value";
+
+    try {
+      const log = await connectWithHandshakeErrors(t, [
+        new SyntaxError(
+          `Unexpected token '\x1b[31mA\x1b[0m\u009b2J', "api_key=${sampleApiKey} Bearer ${sampleBearer}" is not valid JSON`,
+        ),
+      ]);
+      await debugLog.flush();
+
+      const joinedStderr = log.join("\n");
+      assert.match(joinedStderr, /\[stdout\] Non-JSON-RPC output: Unexpected token 'A'/);
+      assert.doesNotMatch(joinedStderr, /\u001b|\u009b/);
+      assert.ok(!joinedStderr.includes(sampleApiKey), "api_key secret must be redacted in stderrLog");
+      assert.ok(!joinedStderr.includes(sampleBearer), "Bearer token must be redacted in stderrLog");
+      assert.match(joinedStderr, /\[REDACTED\]/);
+
+      const rawLogFile = await readFile(debugLog.filePath, "utf8");
+      const entries = rawLogFile
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      const stdoutEntry = entries.find((entry) => entry["event"] === "server.stdout_parse_error");
+      assert.ok(stdoutEntry, "DebugLog must contain a server.stdout_parse_error entry");
+      assert.equal(stdoutEntry["level"], "warn");
+      assert.equal(stdoutEntry["server"], "noisy-srv");
+      assert.equal(stdoutEntry["transport"], "stdio");
+      const debugMsg = String(stdoutEntry["message"] ?? "");
+      assert.match(debugMsg, /\[stdout\] Non-JSON-RPC output: Unexpected token 'A'/);
+      assert.doesNotMatch(debugMsg, /\u001b|\u009b/);
+      assert.ok(!rawLogFile.includes(sampleApiKey), "api_key secret must be redacted in DebugLog");
+      assert.ok(!rawLogFile.includes(sampleBearer), "Bearer token must be redacted in DebugLog");
+
+      assert.deepEqual(
+        notifications.filter((n) => n.message.includes("stdout") || n.message.includes("Non-JSON-RPC")),
+        [],
+        "stdout parse errors must not toast in the TUI",
+      );
+    } finally {
+      setDiagnosticUi(null, false);
+      setDebugLog(prevLog);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("summarizes a real SDK ZodError for valid non-JSON-RPC JSON concisely", async (t) => {
+    const { deserializeMessage } = await import("@modelcontextprotocol/sdk/shared/stdio.js");
+    let sdkZodError: unknown;
+    try {
+      deserializeMessage('{"hello":"world"}');
+    } catch (err) {
+      sdkZodError = err;
+    }
+
+    const log = await connectWithHandshakeErrors(t, [sdkZodError]);
+    assert.deepEqual(log, [
+      "[stdout] Non-JSON-RPC output: Invalid JSON-RPC message (valid JSON, not a JSON-RPC 2.0 frame)",
     ]);
-    const joined = log.join("\n");
-    assert.match(joined, /stdout: .*Unexpected token X in JSON/);
-    assert.doesNotMatch(joined, /\u001b|\u009b/);
   });
 
-  it("does not label non-parse stdio errors (spawn, EPIPE) as stdout output", async (t) => {
-    const log = await connectWithHandshakeErrors(t, [new Error("write EPIPE")]);
-    assert.doesNotMatch(log.join("\n"), /stdout:/);
+  it("caps recorded stdout parse errors per connection with one suppression line and resets on reconnect", async (t) => {
+    const manager = new ServerManager({
+      settings: { toolPrefix: "mcp", requestTimeoutMs: 5000, maxRetries: 0 },
+      mcpServers: {
+        "cap-srv": { command: "unused-cap-srv-349", args: [], transport: "stdio", lifecycle: "lazy" },
+      },
+    });
+    const transports: FakeStdioTransport[] = [];
+    t.mock.method(manager, "createTransport", () => {
+      const transport = createFakeStdioTransport({ serverName: "cap-srv" });
+      transports.push(transport);
+      return transport as unknown as Transport;
+    });
+
+    try {
+      await manager.startServer("cap-srv", process.cwd());
+      const srv = manager.getServer("cap-srv")!;
+      srv.stderrLog.push("real stderr line before flood");
+
+      for (let i = 0; i < 30; i++) {
+        transports[0]!.onerror?.(new SyntaxError(`Unexpected token '${i}' in JSON`));
+      }
+
+      const stdoutLines = srv.stderrLog.filter((line) => line.startsWith("[stdout]"));
+      assert.equal(stdoutLines.length, 21, "must record 20 errors plus 1 suppression notice");
+      assert.equal(
+        stdoutLines[20],
+        "[stdout] Additional non-JSON-RPC stdout output suppressed (limit 20 reached)",
+      );
+      assert.equal(srv.stderrLog[0], "real stderr line before flood");
+
+      // Reconnecting resets the per-connection counter so new stdout parse errors are recorded again.
+      await manager.stopServer("cap-srv");
+      await manager.startServer("cap-srv", process.cwd());
+      transports[1]!.onerror?.(new SyntaxError('Unexpected token \'r\', "after reconnect" is not valid JSON'));
+
+      const afterReconnect = srv.stderrLog.filter((line) => line.includes("after reconnect"));
+      assert.equal(afterReconnect.length, 1, "per-connection cap must reset on reconnect");
+    } finally {
+      await manager.shutdownAll();
+    }
   });
 
-  it("does not record notification-handler errors as stdout output", async (t) => {
+  it("ignores stdout parse errors from an aborted or superseded client", async (t) => {
+    const manager = new ServerManager({
+      settings: { toolPrefix: "mcp", requestTimeoutMs: 5000, maxRetries: 0 },
+      mcpServers: {
+        "stale-srv": { command: "unused-stale-srv-349", args: [], transport: "stdio", lifecycle: "lazy" },
+      },
+    });
+    let firstTransport!: FakeStdioTransport;
+    let call = 0;
+    t.mock.method(manager, "createTransport", () => {
+      call++;
+      if (call === 1) {
+        // Never resolves initialize so stopServer() aborts the pre-ready attempt mid-handshake.
+        firstTransport = {
+          onerror: undefined,
+          onclose: undefined,
+          onmessage: undefined,
+          async start() {},
+          async send() {},
+          async close() {},
+        };
+        return firstTransport as unknown as Transport;
+      }
+      return createFakeStdioTransport({ serverName: "stale-srv" }) as unknown as Transport;
+    });
+
+    try {
+      const pending = assert.rejects(
+        () => manager.startServer("stale-srv", process.cwd()),
+        /cancelled/i,
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      await manager.stopServer("stale-srv");
+      await pending;
+
+      // Emitting on the aborted first transport must not record anything.
+      firstTransport.onerror?.(new SyntaxError('Unexpected token \'s\', "stale after abort" is not valid JSON'));
+      assert.deepEqual(manager.getServer("stale-srv")?.stderrLog, []);
+
+      // Even after a fresh connection becomes ready, the superseded first transport stays silent.
+      await manager.startServer("stale-srv", process.cwd());
+      firstTransport.onerror?.(new SyntaxError('Unexpected token \'s\', "stale after replace" is not valid JSON'));
+      assert.deepEqual(manager.getServer("stale-srv")?.stderrLog, []);
+    } finally {
+      await manager.shutdownAll();
+    }
+  });
+
+  it("preserves recorded [stdout] parse errors in stderrLog when initial connect fails after stdout output", async (t) => {
+    const manager = new ServerManager({
+      settings: { toolPrefix: "mcp", requestTimeoutMs: 5000, maxRetries: 0 },
+      mcpServers: {
+        "crash-srv": { command: "unused-crash-srv-349", args: [], transport: "stdio", lifecycle: "lazy" },
+      },
+    });
+    t.mock.method(manager, "createTransport", () =>
+      createFakeStdioTransport({
+        serverName: "crash-srv",
+        handshakeErrors: [
+          new SyntaxError('Unexpected token \'E\', "Error: DATABASE_URL is required" is not valid JSON'),
+        ],
+        failAfterErrors: "close",
+      }) as unknown as Transport,
+    );
+
+    try {
+      await assert.rejects(() => manager.startServer("crash-srv", process.cwd()));
+      const srv = manager.getServer("crash-srv");
+      assert.equal(srv?.state, "stopped");
+      assert.match(
+        manager.getServerLogs("crash-srv"),
+        /\[stdout\] Non-JSON-RPC output: Unexpected token 'E', "Error: DATABASE_URL is required"/,
+      );
+    } finally {
+      await manager.shutdownAll();
+    }
+  });
+
+  it("does not label non-parse stdio errors (spawn, EPIPE) or notification-handler errors as stdout output", async (t) => {
     const log = await connectWithHandshakeErrors(t, [
+      new Error("write EPIPE"),
+      Object.assign(new Error("spawn missing ENOENT"), { code: "ENOENT" }),
       new SyntaxError("Uncaught error in notification handler: bad params"),
     ]);
-    assert.doesNotMatch(log.join("\n"), /stdout:/);
+    assert.deepEqual(log, []);
+  });
+
+  it("captures sanitized and redacted stdout output from a real stdio child process that prints non-JSON then exits", async () => {
+    const manager = new ServerManager({
+      settings: { toolPrefix: "mcp", requestTimeoutMs: 5000, maxRetries: 0 },
+      mcpServers: {
+        "real-crash": {
+          command: process.execPath,
+          args: [
+            "-e",
+            [
+              'process.stdout.write("\\x1b[31mError\\x1b[0m\\n");',
+              'process.stdout.write("api_key=s3cr3t-VALUE\\n");',
+              'process.stdout.write(\'{"not":"jsonrpc"}\\n\');',
+              "setTimeout(() => process.exit(1), 50);",
+            ].join(" "),
+          ],
+          transport: "stdio",
+          lifecycle: "lazy",
+        },
+      },
+    });
+
+    try {
+      await assert.rejects(() => manager.startServer("real-crash", process.cwd()));
+      const logs = manager.getServerLogs("real-crash");
+      assert.match(logs, /\[stdout\] Non-JSON-RPC output: Unexpected token.*Error/);
+      assert.match(logs, /\[stdout\] Non-JSON-RPC output: Unexpected token.*api_key=\[REDACTED\]/);
+      assert.match(
+        logs,
+        /\[stdout\] Non-JSON-RPC output: Invalid JSON-RPC message \(valid JSON, not a JSON-RPC 2\.0 frame\)/,
+      );
+      assert.doesNotMatch(logs, /\u001b/);
+      assert.ok(!logs.includes("s3cr3t-VALUE"), "secret printed to stdout must be redacted");
+    } finally {
+      await manager.shutdownAll();
+    }
   });
 });

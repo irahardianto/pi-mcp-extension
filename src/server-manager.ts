@@ -39,7 +39,8 @@ import { createTransport } from "./transport-factory.js";
 import {
   classifyClientError,
   classifyConnectFailure,
-  isRecordableStdioStdoutError,
+  formatClientErrorMessage,
+  planStdioStdoutParseError,
   type ClientErrorAction,
   type ConnectFailureAction,
 } from "./connect-policy.js";
@@ -57,11 +58,6 @@ import { runInitialToolDiscovery } from "./tool-discovery.js";
  */
 export function sanitizeStderrLine(line: string): string {
   return sanitizeTerminalText(line);
-}
-
-/** Sanitized message text of a client/transport error, for diagnostics. */
-function clientErrorMessage(err: unknown): string {
-  return sanitizeTerminalText(err instanceof Error ? err.message : String(err));
 }
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -98,6 +94,8 @@ export interface ManagedServer {
   pendingAuthChallenge?: PendingAuthChallenge | undefined;
   /** Whether notifications/tools/list_changed arrived while initial discovery was running (#345). */
   pendingToolRefresh?: boolean;
+  /** Recorded stdio stdout JSON-RPC parse errors for the current connection attempt (#349). */
+  stdoutParseErrorCount?: number | undefined;
 }
 
 /** Called after tool list is refreshed for a server (e.g. on list_changed notification). */
@@ -712,7 +710,7 @@ export class ServerManager {
     }
     const action = classifyClientError(server.config.transport, err);
     if (action.kind === "ignore") {
-      this._reportIgnoredClientError(server, action, err);
+      this._reportIgnoredClientError(server, client, signal, action, err);
       return;
     }
     // WHY: deferred recovery — see the note on _scheduleErrorRecovery.
@@ -720,7 +718,7 @@ export class ServerManager {
       level: "warn",
       event: action.event,
       server: server.name,
-      message: `Server ${server.name} ${action.reason}: ${clientErrorMessage(err)}`,
+      message: `Server ${server.name} ${action.reason}: ${formatClientErrorMessage(err)}`,
       fields: { transport: action.transport },
     });
     this._scheduleErrorRecovery(server, client, signal, cwd);
@@ -728,45 +726,58 @@ export class ServerManager {
 
   /**
    * Log the one ignorable client error that is worth a line: a server notification whose
-   * handler threw (`notifications/progress` with malformed parameters, typically).
+   * handler threw (`notifications/progress` with malformed parameters, typically), or record
+   * a stdio stdout JSON-RPC parse failure in `stderrLog` and diagnostics.
    */
   private _reportIgnoredClientError(
     server: ManagedServer,
+    client: Client,
+    signal: AbortSignal,
     action: Extract<ClientErrorAction, { kind: "ignore" }>,
     err: unknown,
   ): void {
     if (action.diagnostic !== "server.notification_error") {
-      this._recordStdioStdoutError(server, err);
+      this._recordStdioStdoutError(server, client, signal, err);
       return;
     }
     reportDiagnostic({
       level: "info",
       event: "server.notification_error",
       server: server.name,
-      message: clientErrorMessage(err),
+      message: formatClientErrorMessage(err),
       fields: { transport: server.config.transport },
     });
   }
 
   /**
-   * Record a stdio `client.onerror` that is a JSON-RPC parse failure: non-JSON text the child
-   * wrote to stdout, which the SDK skips after reporting it. Other stdio errors (spawn failures,
-   * `write EPIPE`) and notification-handler errors are not stdout output and are not recorded here.
-   * The text is sanitized with `sanitizeStderrLine` and redacted by `_appendStderr`, because a
-   * JSON.parse SyntaxError quotes the offending stdout prefix, which may hold a credential.
+   * Record a stdio `client.onerror` that is a JSON-RPC parse failure: non-JSON text or
+   * non-JSON-RPC JSON the child wrote to stdout, which the SDK skips after reporting it.
+   * Guarded against stale/aborted clients, capped per connection attempt, terminal-sanitized,
+   * and secret-redacted by `_appendStderr` and `reportDiagnostic`.
    */
-  private _recordStdioStdoutError(server: ManagedServer, err: unknown): void {
-    // WHY: clientErrorMessage is sanitizeTerminalText, the same sanitizer as sanitizeStderrLine.
-    const text = clientErrorMessage(err);
-    if (!isRecordableStdioStdoutError(server.config.transport, err, text)) return;
-    const message = `stdout: ${text}`;
-    this._appendStderr(server, message);
+  private _recordStdioStdoutError(
+    server: ManagedServer,
+    client: Client,
+    signal: AbortSignal,
+    err: unknown,
+  ): void {
+    const plan = planStdioStdoutParseError({
+      serverName: server.name,
+      transport: server.config.transport,
+      error: err,
+      recordedCount: server.stdoutParseErrorCount,
+      aborted: signal.aborted,
+      isCurrentClient: server.client === client,
+    });
+    if (!plan) return;
+    server.stdoutParseErrorCount = plan.nextCount;
+    this._appendStderr(server, plan.stderrLine);
     reportDiagnostic({
-      level: "info",
-      event: "server.stdio_stdout_error",
+      level: "warn",
+      event: "server.stdout_parse_error",
       server: server.name,
-      message: `Server ${server.name} stdio error: ${message}`,
-      fields: { transport: "stdio" },
+      message: plan.diagnosticMessage,
+      fields: plan.fields,
     });
   }
 
@@ -858,6 +869,7 @@ export class ServerManager {
   ): Promise<void> {
     server.lastError = null;
     server.pendingToolRefresh = false;
+    server.stdoutParseErrorCount = 0;
     const currentCwd = server.cwd ?? cwd;
     server.cwd = currentCwd;
     const timeoutMs = this.resolveRequestTimeoutMs(server);
@@ -875,7 +887,7 @@ export class ServerManager {
     // through client.onerror, which is only wired after the handshake. Attach a recorder now
     // so they reach stderrLog and the debug log; _wireDisconnectRecovery replaces it on success.
     client.onerror = (err) => {
-      this._recordStdioStdoutError(server, err);
+      this._recordStdioStdoutError(server, client, signal, err);
     };
 
     let discoveredTools = false;
