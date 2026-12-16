@@ -154,6 +154,27 @@ function hasAdditionalPropertiesScopeConflict(
   return b["properties"] !== undefined || b["patternProperties"] !== undefined;
 }
 
+// WHY: In JSON Schema 2020-12 `items` only defers to `prefixItems` in the same schema object,
+// and in Draft-07 `additionalItems` only applies to an array `items` in the same schema object.
+// Flat-merging across a `$ref` boundary would fold sibling `items`/`additionalItems` into the
+// target's tuple scope (or vice versa) and change which array positions each keyword validates.
+function hasArrayTupleScopeConflict(
+  a: Record<string, unknown>,
+  b: Record<string, unknown>,
+): boolean {
+  if (a["prefixItems"] !== undefined) {
+    return b["items"] !== undefined || b["additionalItems"] !== undefined;
+  }
+  return Array.isArray(a["items"]) && b["additionalItems"] !== undefined;
+}
+
+function hasPairwiseScopeConflict(
+  a: Record<string, unknown>,
+  b: Record<string, unknown>,
+): boolean {
+  return hasAdditionalPropertiesScopeConflict(a, b) || hasArrayTupleScopeConflict(a, b);
+}
+
 function hasAnyKeyIn(obj: Record<string, unknown>, keys: ReadonlySet<string>): boolean {
   return Object.keys(obj).some((key) => keys.has(key) && obj[key] !== undefined);
 }
@@ -162,10 +183,7 @@ function hasStructuralRefConflict(
   resolved: Record<string, unknown>,
   siblings: Record<string, unknown>,
 ): boolean {
-  if (
-    hasAdditionalPropertiesScopeConflict(resolved, siblings) ||
-    hasAdditionalPropertiesScopeConflict(siblings, resolved)
-  ) {
+  if (hasPairwiseScopeConflict(resolved, siblings) || hasPairwiseScopeConflict(siblings, resolved)) {
     return true;
   }
   return hasAnyKeyIn(resolved, REF_STRUCTURAL_KEYS) || hasAnyKeyIn(siblings, REF_STRUCTURAL_KEYS);

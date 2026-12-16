@@ -105,6 +105,8 @@ describe("schema-allof pure raw JSON Schema helpers", () => {
       minLength: 2,
     });
     assert.equal(inheritCombinatorType(null, "string"), null);
+    assert.equal(inheritCombinatorType(false, "string"), false);
+    assert.equal(inheritCombinatorType(true, "string"), true);
   });
 
   it("selects the tuple rest keyword for Draft 2020-12 prefixItems vs Draft-07 array items", () => {

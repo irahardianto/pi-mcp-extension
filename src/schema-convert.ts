@@ -192,6 +192,20 @@ function convertBooleanRefTarget(
   );
 }
 
+function attachNotOption(
+  schema: Record<string, unknown>,
+  opts: Record<string, unknown>,
+  ctx: ConversionContext,
+): Record<string, unknown> {
+  if (!isSchemaValue(schema["not"])) {
+    return opts;
+  }
+  return {
+    ...opts,
+    not: convertJsonSchemaToTypebox(schema["not"], ctx.rootDefs, ctx.effectiveRoot, ctx.seenRefs),
+  };
+}
+
 function convertRefSchema(
   ref: string,
   schema: Record<string, unknown>,
@@ -201,12 +215,12 @@ function convertRefSchema(
   if (ctx.seenRefs.has(ref)) {
     // WHY: Break recursive $ref cycles along the active resolution path to prevent
     // stack overflow or exponential blowup on self-referential schemas.
-    return Type.Any(opts);
+    return Type.Any(attachNotOption(schema, opts, ctx));
   }
 
   const resolved = resolveRefTarget(ref, ctx.rootDefs, ctx.effectiveRoot);
   if (resolved === undefined) {
-    return Type.Any(opts);
+    return Type.Any(attachNotOption(schema, opts, ctx));
   }
 
   const nextSeen = new Set(ctx.seenRefs);
@@ -274,11 +288,7 @@ function convertEnumSchema(schema: Record<string, unknown>, opts: Record<string,
 function convertPreTypeSchema(
   schema: Record<string, unknown>,
   opts: Record<string, unknown>,
-  ctx: ConversionContext,
 ): TSchema | null {
-  if (typeof schema["$ref"] === "string") {
-    return convertRefSchema(schema["$ref"], schema, opts, ctx);
-  }
   if ("const" in schema && schema["const"] !== undefined) {
     return convertConstSchema(schema["const"], opts);
   }
@@ -610,7 +620,7 @@ function resolveNonTypedSchema(
   opts: Record<string, unknown>,
   ctx: ConversionContext,
 ): TSchema | null {
-  const preType = convertPreTypeSchema(schema, opts, ctx);
+  const preType = convertPreTypeSchema(schema, opts);
   if (preType) {
     return preType;
   }
@@ -619,6 +629,28 @@ function resolveNonTypedSchema(
     return convertMultiTypeSchema(schema, rawType, opts, ctx);
   }
   return null;
+}
+
+function convertNonRefSchema(
+  schema: Record<string, unknown>,
+  opts: Record<string, unknown>,
+  ctx: ConversionContext,
+): TSchema {
+  const schemaOpts = attachNotOption(schema, opts, ctx);
+  const nonTyped = resolveNonTypedSchema(schema, schemaOpts, ctx);
+  if (nonTyped) {
+    return nonTyped;
+  }
+
+  const type = inferSchemaType(schema, ctx);
+  if (type !== "object" && type !== "array") {
+    const combinator = convertCombinatorSchema(schema, type, schemaOpts, ctx);
+    if (combinator) {
+      return combinator;
+    }
+  }
+
+  return convertTypedSchema(type, schema, schemaOpts, ctx);
 }
 
 /**
@@ -661,26 +693,8 @@ export function convertJsonSchemaToTypebox(
   };
 
   const ctx: ConversionContext = { rootDefs, effectiveRoot, seenRefs };
-  if (isSchemaValue(schema["not"])) {
-    opts["not"] = convertJsonSchemaToTypebox(
-      schema["not"],
-      ctx.rootDefs,
-      ctx.effectiveRoot,
-      ctx.seenRefs,
-    );
+  if (typeof schema["$ref"] === "string") {
+    return convertRefSchema(schema["$ref"], schema, opts, ctx);
   }
-  const nonTyped = resolveNonTypedSchema(schema, opts, ctx);
-  if (nonTyped) {
-    return nonTyped;
-  }
-
-  const type = inferSchemaType(schema, ctx);
-  if (type !== "object" && type !== "array") {
-    const combinator = convertCombinatorSchema(schema, type, opts, ctx);
-    if (combinator) {
-      return combinator;
-    }
-  }
-
-  return convertTypedSchema(type, schema, opts, ctx);
+  return convertNonRefSchema(schema, opts, ctx);
 }

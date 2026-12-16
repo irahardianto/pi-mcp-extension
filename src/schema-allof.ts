@@ -131,9 +131,9 @@ const EXPLICIT_SCHEMA_TYPE_KEYS = [
   "allOf",
 ] as const;
 
-export function inheritCombinatorType(sub: unknown, rawType: unknown): Record<string, unknown> {
+export function inheritCombinatorType(sub: unknown, rawType: unknown): RawJsonSchema {
   if (!isPlainObject(sub)) {
-    return sub as Record<string, unknown>;
+    return sub as RawJsonSchema;
   }
   if (
     typeof rawType === "string" &&

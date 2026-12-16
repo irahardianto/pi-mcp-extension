@@ -1973,6 +1973,158 @@ describe("convertJsonSchemaToTypebox", () => {
       );
     }
   });
+
+  it("preserves array-tuple scoping across $ref siblings and avoids redundant not conversion (#347)", async () => {
+    const { validateToolArguments } = await import("@earendil-works/pi-ai");
+    const { Compile } = await import("typebox/compile");
+
+    const params = convertJsonSchemaToTypebox({
+      type: "object",
+      $defs: {
+        PrefixTuple: { type: "array", prefixItems: [{ type: "string" }] },
+        NumArray: { type: "array", items: { type: "number" } },
+        Draft07Tuple: { type: "array", items: [{ type: "string" }] },
+        NoopAdditionalItems: { additionalItems: false },
+        Never: false,
+        Always: true,
+        Cycle: { $ref: "#/$defs/Cycle", not: { const: "blocked" } },
+      },
+      properties: {
+        // 2020-12: sibling `items` applies to ALL elements (including index 0), not just rest
+        prefixPlusNumItems: { $ref: "#/$defs/PrefixTuple", items: { type: "number" } },
+        prefixPlusStrItems: { $ref: "#/$defs/PrefixTuple", items: { type: "string" } },
+        prefixPlusFalseItems: { $ref: "#/$defs/PrefixTuple", items: false },
+        // Symmetric: target `items` + sibling `prefixItems`
+        itemsPlusPrefix: { $ref: "#/$defs/NumArray", prefixItems: [{ type: "string" }] },
+        // Draft-07: sibling `additionalItems` does NOT scope across `$ref` to target tuple `items`
+        draft07TuplePlusAdditional: { $ref: "#/$defs/Draft07Tuple", additionalItems: false },
+        // Symmetric: target `additionalItems` + sibling `prefixItems` / tuple `items`
+        additionalPlusPrefix: {
+          $ref: "#/$defs/NoopAdditionalItems",
+          prefixItems: [{ type: "string" }],
+        },
+        additionalPlusDraft07: {
+          $ref: "#/$defs/NoopAdditionalItems",
+          items: [{ type: "string" }],
+        },
+        // Disjoint non-conflicting array sibling still merges flat without allOf
+        disjointArrayRef: { $ref: "#/$defs/NumArray", minItems: 1 },
+        // `$ref` + `not` across resolved, unresolvable, cyclic, and boolean targets
+        refMissingWithNot: { $ref: "#/$defs/Missing", not: { const: "nope" } },
+        refCycleWithNot: { $ref: "#/$defs/Cycle" },
+        refTrueWithNot: { $ref: "#/$defs/Always", not: { const: "nope" } },
+        refFalseWithNot: { $ref: "#/$defs/Never", not: { const: "nope" }, description: "never" },
+      },
+    });
+
+    const props = (params as unknown as { properties: Record<string, Record<string, unknown>> })
+      .properties;
+    // Disjoint non-conflicting array $ref stays flat
+    assert.equal(props["disjointArrayRef"]?.["type"], "array");
+    assert.equal(props["disjointArrayRef"]?.["minItems"], 1);
+    assert.equal(Object.hasOwn(props["disjointArrayRef"] ?? {}, "allOf"), false);
+    // Conflicting tuple/items/additionalItems $ref siblings use allOf
+    assert.ok(Array.isArray(props["prefixPlusNumItems"]?.["allOf"]));
+    assert.ok(Array.isArray(props["itemsPlusPrefix"]?.["allOf"]));
+    assert.ok(Array.isArray(props["draft07TuplePlusAdditional"]?.["allOf"]));
+    assert.ok(Array.isArray(props["additionalPlusPrefix"]?.["allOf"]));
+    assert.ok(Array.isArray(props["additionalPlusDraft07"]?.["allOf"]));
+    // Boolean false $ref target stays clean { enum: [] } without dead `not`
+    assert.deepEqual(props["refFalseWithNot"]?.["enum"], []);
+    assert.equal(Object.hasOwn(props["refFalseWithNot"] ?? {}, "not"), false);
+
+    // Resolved $ref + not converts the `not` subschema strictly once (not before and after ref merge)
+    let singleNotConversions = 0;
+    const trackedNot: Record<string, unknown> = {};
+    Object.defineProperty(trackedNot, "const", {
+      enumerable: true,
+      get() {
+        singleNotConversions += 1;
+        return "forbidden";
+      },
+    });
+    const singleRefNot = convertJsonSchemaToTypebox({
+      $defs: { Str: { type: "string" } },
+      $ref: "#/$defs/Str",
+      not: trackedNot,
+    });
+    // `convertPreTypeSchema` reads `schema["const"]` once for the guard and once to convert it.
+    assert.equal(singleNotConversions, 2);
+    assert.equal(Compile(singleRefNot).Check("ok"), true);
+    assert.equal(Compile(singleRefNot).Check("forbidden"), false);
+
+    // Chained $ref + not evaluates `not` once per hop (linear, not exponential)
+    const chainDefs: Record<string, Record<string, unknown>> = {
+      L20: { type: "string" },
+    };
+    let notReads = 0;
+    for (let i = 19; i >= 0; i--) {
+      const nextRef = `#/$defs/L${i + 1}`;
+      const def: Record<string, unknown> = { $ref: nextRef };
+      Object.defineProperty(def, "not", {
+        enumerable: true,
+        get() {
+          notReads += 1;
+          return { const: `bad_${i}` };
+        },
+      });
+      chainDefs[`L${i}`] = def;
+    }
+    const chainConverted = convertJsonSchemaToTypebox({
+      $defs: chainDefs,
+      $ref: "#/$defs/L0",
+    });
+    const chainValidator = Compile(chainConverted);
+    assert.equal(chainValidator.Check("ok"), true);
+    assert.equal(chainValidator.Check("bad_0"), false);
+    assert.equal(chainValidator.Check("bad_19"), false);
+    assert.ok(notReads <= 100, `Expected linear not reads on chained $ref, got ${notReads}`);
+
+    const tool = { name: "tuple_ref_tool", description: "tuple_ref_tool", parameters: params };
+    assert.deepEqual(
+      validateToolArguments(tool, {
+        type: "toolCall",
+        id: "call_tuple_ref_ok",
+        name: "tuple_ref_tool",
+        arguments: {
+          prefixPlusStrItems: ["hello", "world"],
+          draft07TuplePlusAdditional: ["a", 1],
+          additionalPlusPrefix: ["a", 1],
+          additionalPlusDraft07: ["a", 1],
+          disjointArrayRef: [1, 2],
+          refMissingWithNot: "ok",
+          refCycleWithNot: "ok",
+          refTrueWithNot: "ok",
+        },
+      }),
+      {
+        prefixPlusStrItems: ["hello", "world"],
+        draft07TuplePlusAdditional: ["a", 1],
+        additionalPlusPrefix: ["a", 1],
+        additionalPlusDraft07: ["a", 1],
+        disjointArrayRef: [1, 2],
+        refMissingWithNot: "ok",
+        refCycleWithNot: "ok",
+        refTrueWithNot: "ok",
+      },
+    );
+
+    const validator = Compile(params);
+    for (const [label, badArgs] of [
+      ["prefixPlusNumItems ['abc', 1]", { prefixPlusNumItems: ["abc", 1] }],
+      ["prefixPlusNumItems ['abc']", { prefixPlusNumItems: ["abc"] }],
+      ["prefixPlusStrItems ['abc', 1]", { prefixPlusStrItems: ["abc", 1] }],
+      ["prefixPlusFalseItems ['abc']", { prefixPlusFalseItems: ["abc"] }],
+      ["itemsPlusPrefix ['abc', 1]", { itemsPlusPrefix: ["abc", 1] }],
+      ["disjointArrayRef empty", { disjointArrayRef: [] }],
+      ["refMissingWithNot blocked", { refMissingWithNot: "nope" }],
+      ["refCycleWithNot blocked", { refCycleWithNot: "blocked" }],
+      ["refTrueWithNot blocked", { refTrueWithNot: "nope" }],
+      ["refFalseWithNot any", { refFalseWithNot: "x" }],
+    ] as const) {
+      assert.equal(validator.Check(badArgs), false, `Expected ${label} to be rejected`);
+    }
+  });
 });
 
 // ── Tool Name Sanitization ────────────────────────────────────────────────────
