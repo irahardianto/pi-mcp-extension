@@ -2,19 +2,19 @@
  * Pure raw JSON Schema shape inference and `allOf` property/`required` flattening for pi-mcp.
  */
 
-import { resolveRefTarget } from "./schema-refs.js";
+import { resolveRefTarget, type RawJsonSchema } from "./schema-refs.js";
 
 // ─── Raw JSON Schema Context & Accumulators ───────────────────────────────────
 
 export interface ConversionContext {
-  rootDefs: Record<string, Record<string, unknown>>;
+  rootDefs: Record<string, RawJsonSchema>;
   effectiveRoot: Record<string, unknown>;
   seenRefs: ReadonlySet<string>;
 }
 
 /** A property schema paired with the `$ref` path that was dereferenced to reach it. */
 export interface MergedProperty {
-  schema: Record<string, unknown>;
+  schema: RawJsonSchema;
   seenRefs: ReadonlySet<string>;
 }
 
@@ -31,15 +31,26 @@ export function isPlainObject(val: unknown): val is Record<string, unknown> {
   return typeof val === "object" && val !== null && !Array.isArray(val);
 }
 
+export function isSchemaValue(val: unknown): val is RawJsonSchema {
+  return isPlainObject(val) || typeof val === "boolean";
+}
+
 function hasObjectSchemaKeywords(schema: Record<string, unknown>): boolean {
-  if (isPlainObject(schema["properties"]) || Array.isArray(schema["required"])) {
+  if (
+    isPlainObject(schema["properties"]) ||
+    Array.isArray(schema["required"]) ||
+    isPlainObject(schema["patternProperties"])
+  ) {
     return true;
   }
-  return (
+  if (
     schema["additionalProperties"] !== undefined ||
-    typeof schema["minProperties"] === "number" ||
-    typeof schema["maxProperties"] === "number"
-  );
+    isSchemaValue(schema["propertyNames"]) ||
+    isPlainObject(schema["dependentRequired"])
+  ) {
+    return true;
+  }
+  return typeof schema["minProperties"] === "number" || typeof schema["maxProperties"] === "number";
 }
 
 function hasArraySchemaKeywords(schema: Record<string, unknown>): boolean {
@@ -66,7 +77,7 @@ function isRefToObjectSchema(
   }
   seenRefs.add(ref);
   const resolved = resolveRefTarget(ref, ctx.rootDefs, ctx.effectiveRoot);
-  return resolved ? isObjectLikeSubSchema(resolved, ctx, seenRefs) : false;
+  return isPlainObject(resolved) ? isObjectLikeSubSchema(resolved, ctx, seenRefs) : false;
 }
 
 /** Whether a sub-schema describes an object directly, through a `$ref`, or through a nested `allOf`. */
@@ -185,7 +196,7 @@ function mergeSubSchemaProperties(
       // `Object.prototype` keys become own enumerable properties even on a plain `{}` accumulator.
       Object.defineProperty(mergedProperties, key, {
         value: {
-          schema: value as Record<string, unknown>,
+          schema: value as RawJsonSchema,
           seenRefs,
         },
         enumerable: true,
@@ -226,7 +237,7 @@ function mergeAllOfRef(
   }
   merge.visitedRefs.add(ref);
   const resolved = resolveRefTarget(ref, ctx.rootDefs, ctx.effectiveRoot);
-  if (!resolved) {
+  if (!isPlainObject(resolved)) {
     return;
   }
   const nextActiveRefs = new Set(activeRefs);

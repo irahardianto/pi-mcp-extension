@@ -9,10 +9,19 @@ import {
   inferSchemaType,
   inheritCombinatorType,
   isPlainObject,
+  isSchemaValue,
   tupleRestKeyword,
   type ConversionContext,
 } from "./schema-allof.js";
-import { resolveRefTarget } from "./schema-refs.js";
+import {
+  buildNeverSchema,
+  buildUnsafeKeywordSchema,
+  convertDependentRequired,
+  convertPatternProperties,
+  extractRefSiblings,
+  mergeRefWithSiblings,
+} from "./schema-keywords.js";
+import { resolveRefTarget, type RawJsonSchema } from "./schema-refs.js";
 
 // ─── Schema Conversion ────────────────────────────────────────────────────────
 
@@ -162,6 +171,27 @@ function markSchemaOptional(schema: TSchema): TSchema {
   return Object.defineProperties(clone, OPTIONAL_MARKER_DESCRIPTORS);
 }
 
+function convertBooleanRefTarget(
+  resolved: boolean,
+  schema: Record<string, unknown>,
+  opts: Record<string, unknown>,
+  ctx: ConversionContext,
+): TSchema {
+  if (!resolved) {
+    return buildNeverSchema(opts);
+  }
+  const { meta, siblings, hasSiblings } = extractRefSiblings(schema);
+  if (!hasSiblings) {
+    return Type.Any(opts);
+  }
+  return convertJsonSchemaToTypebox(
+    { ...siblings, ...meta },
+    ctx.rootDefs,
+    ctx.effectiveRoot,
+    ctx.seenRefs,
+  );
+}
+
 function convertRefSchema(
   ref: string,
   schema: Record<string, unknown>,
@@ -175,24 +205,17 @@ function convertRefSchema(
   }
 
   const resolved = resolveRefTarget(ref, ctx.rootDefs, ctx.effectiveRoot);
-  if (!resolved) {
+  if (resolved === undefined) {
     return Type.Any(opts);
-  }
-
-  // Merge sibling metadata from the $ref site into the resolved schema
-  const merged: Record<string, unknown> = { ...resolved };
-  if (typeof schema["description"] === "string") {
-    merged["description"] = schema["description"];
-  }
-  if (typeof schema["title"] === "string") {
-    merged["title"] = schema["title"];
-  }
-  if ("default" in schema && schema["default"] !== undefined) {
-    merged["default"] = schema["default"];
   }
 
   const nextSeen = new Set(ctx.seenRefs);
   nextSeen.add(ref);
+  if (typeof resolved === "boolean") {
+    return convertBooleanRefTarget(resolved, schema, opts, { ...ctx, seenRefs: nextSeen });
+  }
+
+  const merged = mergeRefWithSiblings(resolved, schema);
   return convertJsonSchemaToTypebox(merged, ctx.rootDefs, ctx.effectiveRoot, nextSeen);
 }
 
@@ -203,7 +226,23 @@ function convertConstSchema(val: unknown, opts: Record<string, unknown>): TSchem
   if (typeof val === "string" || typeof val === "number" || typeof val === "boolean") {
     return Type.Literal(val, opts);
   }
+  if (typeof val === "object") {
+    return buildUnsafeKeywordSchema("const", val, opts);
+  }
   return Type.Any(opts);
+}
+
+function convertEnumMember(value: unknown): TSchema | undefined {
+  if (value === null) {
+    return Type.Null();
+  }
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+    return Type.Literal(value);
+  }
+  if (typeof value === "object") {
+    return buildUnsafeKeywordSchema("const", value, {});
+  }
+  return undefined;
 }
 
 function convertEnumSchema(schema: Record<string, unknown>, opts: Record<string, unknown>): TSchema {
@@ -211,18 +250,19 @@ function convertEnumSchema(schema: Record<string, unknown>, opts: Record<string,
   const members: TSchema[] = [];
   let hasNullMember = false;
   for (const v of enumVals) {
-    if (v === null) {
-      members.push(Type.Null());
-      hasNullMember = true;
-    } else if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
-      members.push(Type.Literal(v));
+    const member = convertEnumMember(v);
+    if (member) {
+      members.push(member);
+      if (v === null) {
+        hasNullMember = true;
+      }
     }
   }
   if (Array.isArray(schema["type"]) && schema["type"].includes("null") && !hasNullMember) {
     members.push(Type.Null());
   }
   if (members.length === 0) {
-    return Type.Any(opts);
+    return buildNeverSchema(opts);
   }
   const ordered = orderUnionMembers(members);
   if (ordered.length === 1) {
@@ -380,7 +420,7 @@ function convertArraySchema(
     return Type.Tuple(
       tupleItems.map((item) =>
         convertJsonSchemaToTypebox(
-          item as Record<string, unknown>,
+          item as RawJsonSchema,
           ctx.rootDefs,
           ctx.effectiveRoot,
           ctx.seenRefs,
@@ -391,7 +431,7 @@ function convertArraySchema(
   }
   const items = schema["items"];
   return Type.Array(
-    isPlainObject(items)
+    isSchemaValue(items)
       ? convertJsonSchemaToTypebox(
           items,
           ctx.rootDefs,
@@ -403,19 +443,80 @@ function convertArraySchema(
   );
 }
 
+function applyAdditionalPropertiesOption(
+  additionalProperties: unknown,
+  droppedInvalidPattern: boolean,
+  objOpts: Record<string, unknown>,
+  ctx: ConversionContext,
+): void {
+  // WHY: If a non-`/u` `patternProperties` key had to be omitted, enforcing `additionalProperties: false`
+  // or a subschema would falsely reject valid keys matching the dropped pattern.
+  if (droppedInvalidPattern && additionalProperties !== true) {
+    return;
+  }
+  if (typeof additionalProperties === "boolean") {
+    objOpts["additionalProperties"] = additionalProperties;
+  } else if (isPlainObject(additionalProperties)) {
+    objOpts["additionalProperties"] = convertJsonSchemaToTypebox(
+      additionalProperties,
+      ctx.rootDefs,
+      ctx.effectiveRoot,
+      ctx.seenRefs,
+    );
+  }
+}
+
+function applyObjectKeywordOptions(
+  schema: Record<string, unknown>,
+  objOpts: Record<string, unknown>,
+  ctx: ConversionContext,
+): void {
+  const { patternProperties, droppedInvalidPattern } = convertPatternProperties(
+    schema["patternProperties"],
+    (sub) =>
+      convertJsonSchemaToTypebox(
+        sub as RawJsonSchema,
+        ctx.rootDefs,
+        ctx.effectiveRoot,
+        ctx.seenRefs,
+      ),
+    isValidUnicodePattern,
+  );
+  if (patternProperties) {
+    objOpts["patternProperties"] = patternProperties;
+  }
+  applyAdditionalPropertiesOption(
+    schema["additionalProperties"],
+    droppedInvalidPattern,
+    objOpts,
+    ctx,
+  );
+  if (isSchemaValue(schema["propertyNames"])) {
+    objOpts["propertyNames"] = convertJsonSchemaToTypebox(
+      schema["propertyNames"],
+      ctx.rootDefs,
+      ctx.effectiveRoot,
+      ctx.seenRefs,
+    );
+  }
+  const dependentRequired = convertDependentRequired(schema["dependentRequired"]);
+  if (dependentRequired) {
+    objOpts["dependentRequired"] = dependentRequired;
+  }
+}
+
 function convertObjectSchema(
   schema: Record<string, unknown>,
   opts: Record<string, unknown>,
   ctx: ConversionContext,
 ): TSchema {
   const merge = collectObjectSchemaMembers(schema, ctx);
-  const additionalProperties = schema["additionalProperties"];
 
   let allOfSchemas: TSchema[] | undefined;
   if (Array.isArray(schema["allOf"])) {
     allOfSchemas = (schema["allOf"] as unknown[]).map((sub) =>
       convertJsonSchemaToTypebox(
-        sub as Record<string, unknown>,
+        sub as RawJsonSchema,
         ctx.rootDefs,
         ctx.effectiveRoot,
         ctx.seenRefs,
@@ -438,16 +539,7 @@ function convertObjectSchema(
   const props = Object.fromEntries(propEntries);
 
   const objOpts: Record<string, unknown> = { ...opts };
-  if (typeof additionalProperties === "boolean") {
-    objOpts["additionalProperties"] = additionalProperties;
-  } else if (isPlainObject(additionalProperties)) {
-    objOpts["additionalProperties"] = convertJsonSchemaToTypebox(
-      additionalProperties,
-      ctx.rootDefs,
-      ctx.effectiveRoot,
-      ctx.seenRefs,
-    );
-  }
+  applyObjectKeywordOptions(schema, objOpts, ctx);
 
   if (merge.required.size > 0) {
     objOpts["required"] = Array.from(merge.required);
@@ -457,7 +549,7 @@ function convertObjectSchema(
     objOpts["oneOf"] = orderUnionMembers(
       (schema["oneOf"] as unknown[]).map((sub) =>
         convertJsonSchemaToTypebox(
-          sub as Record<string, unknown>,
+          sub as RawJsonSchema,
           ctx.rootDefs,
           ctx.effectiveRoot,
           ctx.seenRefs,
@@ -469,7 +561,7 @@ function convertObjectSchema(
     objOpts["anyOf"] = orderUnionMembers(
       (schema["anyOf"] as unknown[]).map((sub) =>
         convertJsonSchemaToTypebox(
-          sub as Record<string, unknown>,
+          sub as RawJsonSchema,
           ctx.rootDefs,
           ctx.effectiveRoot,
           ctx.seenRefs,
@@ -530,29 +622,30 @@ function resolveNonTypedSchema(
 }
 
 /**
- * Convert a JSON Schema object to a TypeBox schema.
+ * Convert a JSON Schema object (or boolean schema) to a TypeBox schema.
  * Handles the common subset used by real-world MCP servers:
- *   - Primitives (string, number, integer, boolean, null)
+ *   - Primitives (string, number, integer, boolean, null) and boolean schemas (`true` / `false`)
  *   - Arrays, tuples (prefixItems / array items, with a variadic `items` after
  *     `prefixItems` or `additionalItems` after a draft-07 tuple), objects
- *     (with required/optional/additionalProperties)
- *   - Enums and const (string, numeric, boolean, and nullable enums → Union of Literals)
+ *     (with required/optional/additionalProperties/patternProperties/propertyNames/dependentRequired)
+ *   - Enums and const (primitive, object/array, empty `enum: []`, and nullable enums)
  *   - Nullable and multi-type arrays ("type": ["string", "null"]) with Type.Null() ordered first
  *   - Cycle-safe $ref (#, #/$defs/, #/definitions/, and arbitrary RFC 6901 JSON Pointers)
- *   - oneOf / anyOf → TypeBox Union
+ *     with JSON Schema 2020-12 sibling keywords
+ *   - `not`, oneOf / anyOf → TypeBox Union
  *   - allOf → TypeBox Intersect; when it composes object sub-schemas or `$ref`s to
  *     object definitions, an object schema with merged `properties` / `required`
  *     (recursing through nested `allOf` and chained `$ref`s) that keeps the members
  * Falls back to Type.Any() for unresolvable $ref, recursive cycles, or missing type.
  */
 export function convertJsonSchemaToTypebox(
-  schema: Record<string, unknown>,
-  defs?: Record<string, Record<string, unknown>>,
+  schema: RawJsonSchema,
+  defs?: Record<string, RawJsonSchema>,
   rootSchema?: Record<string, unknown>,
   seenRefs: ReadonlySet<string> = new Set(),
 ): TSchema {
   if (!isPlainObject(schema)) {
-    return Type.Any();
+    return schema === false ? buildNeverSchema({}) : Type.Any();
   }
 
   const effectiveRoot = rootSchema ?? schema;
@@ -560,14 +653,22 @@ export function convertJsonSchemaToTypebox(
 
   // Extract $defs / definitions for $ref resolution (carried through recursive calls)
   const localDefs = (schema["$defs"] ?? schema["definitions"]) as
-    | Record<string, Record<string, unknown>>
+    | Record<string, RawJsonSchema>
     | undefined;
-  const rootDefs: Record<string, Record<string, unknown>> = {
+  const rootDefs: Record<string, RawJsonSchema> = {
     ...(isPlainObject(localDefs) ? localDefs : {}),
     ...defs,
   };
 
   const ctx: ConversionContext = { rootDefs, effectiveRoot, seenRefs };
+  if (isSchemaValue(schema["not"])) {
+    opts["not"] = convertJsonSchemaToTypebox(
+      schema["not"],
+      ctx.rootDefs,
+      ctx.effectiveRoot,
+      ctx.seenRefs,
+    );
+  }
   const nonTyped = resolveNonTypedSchema(schema, opts, ctx);
   if (nonTyped) {
     return nonTyped;

@@ -31,6 +31,7 @@ const PURE_MODULES = [
   "oauth-policy.ts",
   "schema-allof.ts",
   "schema-convert.ts",
+  "schema-keywords.ts",
   "schema-refs.ts",
   "secret-redaction.ts",
   "server-provenance.ts",

@@ -1518,6 +1518,461 @@ describe("convertJsonSchemaToTypebox", () => {
       /refMax: must be < 10/,
     );
   });
+
+  it("preserves patternProperties with /u validation, additionalProperties fallback, and prototype safety (#347)", async () => {
+    const { validateToolArguments } = await import("@earendil-works/pi-ai");
+
+    // Implicit object with patternProperties + additionalProperties: false (repro #347 item 1)
+    const implicitPatternObj = convertJsonSchemaToTypebox({
+      patternProperties: { "^x-": { type: "string" } },
+      additionalProperties: false,
+    }) as SchemaJson;
+    assert.equal(implicitPatternObj.type, "object");
+    assert.ok(implicitPatternObj["patternProperties"]);
+    const tool1 = { name: "pat_tool", description: "pat_tool", parameters: implicitPatternObj as TSchema };
+    assert.deepEqual(
+      validateToolArguments(tool1, {
+        type: "toolCall",
+        id: "call_pat_ok",
+        name: "pat_tool",
+        arguments: { "x-custom": "val" },
+      }),
+      { "x-custom": "val" },
+    );
+    assert.throws(
+      () =>
+        validateToolArguments(tool1, {
+          type: "toolCall",
+          id: "call_pat_bad_val",
+          name: "pat_tool",
+          arguments: { "x-custom": 123 },
+        }),
+      /x-custom/,
+    );
+    assert.throws(
+      () =>
+        validateToolArguments(tool1, {
+          type: "toolCall",
+          id: "call_pat_bad_key",
+          name: "pat_tool",
+          arguments: { "y-bad": "val" },
+        }),
+      /y-bad/,
+    );
+
+    // Non-/u PCRE pattern key is omitted; sibling additionalProperties: false (or subschema) is also
+    // omitted so keys matching the dropped pattern are not falsely rejected, while valid patterns still enforce
+    const mixedPcre = convertJsonSchemaToTypebox({
+      type: "object",
+      patternProperties: {
+        "(?i)^x-": { type: "string" },
+        "^y-": { type: "number" },
+      },
+      additionalProperties: false,
+    }) as SchemaJson;
+    const mixedPatterns = mixedPcre["patternProperties"] as Record<string, unknown>;
+    assert.equal(Object.hasOwn(mixedPatterns, "(?i)^x-"), false);
+    assert.equal(Object.hasOwn(mixedPatterns, "^y-"), true);
+    assert.equal(Object.hasOwn(mixedPcre, "additionalProperties"), false);
+    const toolMixed = { name: "mixed_pat", description: "mixed_pat", parameters: mixedPcre as TSchema };
+    assert.deepEqual(
+      validateToolArguments(toolMixed, {
+        type: "toolCall",
+        id: "call_mixed_ok",
+        name: "mixed_pat",
+        arguments: { "X-Custom": "allowed", "y-count": 3 },
+      }),
+      { "X-Custom": "allowed", "y-count": 3 },
+    );
+    assert.throws(
+      () =>
+        validateToolArguments(toolMixed, {
+          type: "toolCall",
+          id: "call_mixed_bad",
+          name: "mixed_pat",
+          arguments: { "y-count": "not-a-number" },
+        }),
+      /y-count/,
+    );
+
+    // Benign additionalProperties: true is preserved even when a non-/u key is dropped
+    const pcreWithTrue = convertJsonSchemaToTypebox({
+      type: "object",
+      patternProperties: { "(?i)^x-": { type: "string" } },
+      additionalProperties: true,
+    }) as SchemaJson;
+    assert.equal(Object.hasOwn(pcreWithTrue, "patternProperties"), false);
+    assert.equal(pcreWithTrue.additionalProperties, true);
+
+    // Empty patternProperties never attaches patternProperties onto empty objects
+    const emptyPattern = convertJsonSchemaToTypebox({
+      type: "object",
+      patternProperties: {},
+    }) as SchemaJson;
+    assert.equal(Object.hasOwn(emptyPattern, "patternProperties"), false);
+    assert.deepEqual(emptyPattern.properties, {});
+
+    // Prototype-key regex pattern & boolean false subschema in patternProperties
+    const protoAndFalse = convertJsonSchemaToTypebox(
+      JSON.parse(
+        '{"type":"object","patternProperties":{"__proto__":{"type":"string"},"^bad_":false}}',
+      ) as Record<string, unknown>,
+    ) as SchemaJson;
+    const pp = protoAndFalse["patternProperties"] as Record<string, unknown>;
+    assert.equal(Object.getPrototypeOf(pp), Object.prototype);
+    assert.equal(Object.hasOwn(pp, "__proto__"), true);
+    const toolBad = { name: "bad_pat", description: "bad_pat", parameters: protoAndFalse as TSchema };
+    assert.deepEqual(
+      validateToolArguments(toolBad, {
+        type: "toolCall",
+        id: "call_bad_pat_ok",
+        name: "bad_pat",
+        arguments: { ok: 1 },
+      }),
+      { ok: 1 },
+    );
+    assert.throws(
+      () =>
+        validateToolArguments(toolBad, {
+          type: "toolCall",
+          id: "call_bad_pat_reject",
+          name: "bad_pat",
+          arguments: { bad_field: "x" },
+        }),
+      /bad_field/,
+    );
+
+    // allOf composing a patternProperties-only subschema infers object shape
+    const allOfPattern = convertJsonSchemaToTypebox({
+      allOf: [{ patternProperties: { "^x-": { type: "string" } } }],
+    }) as SchemaJson;
+    assert.equal(allOfPattern.type, "object");
+  });
+
+  it("enforces boolean JSON Schemas (false / true) across root, properties, items, prefixItems, and $ref (#347)", async () => {
+    const { validateToolArguments } = await import("@earendil-works/pi-ai");
+    const { Compile } = await import("typebox/compile");
+
+    // Root boolean schemas
+    const rootFalse = convertJsonSchemaToTypebox(false);
+    assert.deepEqual((rootFalse as Record<string, unknown>)["enum"], []);
+    assert.equal(Compile(rootFalse).Check("anything"), false);
+    assert.equal(Compile(rootFalse).Check(null), false);
+
+    const rootTrue = convertJsonSchemaToTypebox(true);
+    assert.equal(Compile(rootTrue).Check("anything"), true);
+    assert.equal(Compile(rootTrue).Check({ a: 1 }), true);
+
+    // Nested boolean properties, items: false, items: true, prefixItems with false, and boolean $ref targets
+    const params = convertJsonSchemaToTypebox({
+      type: "object",
+      $defs: {
+        Never: false,
+        Anything: true,
+      },
+      properties: {
+        nested: {
+          type: "object",
+          properties: {
+            forbidden: false,
+            allowed: true,
+          },
+        },
+        emptyArr: { type: "array", items: false },
+        anyArr: { type: "array", items: true },
+        badTuple: { type: "array", prefixItems: [{ type: "string" }, false] },
+        refNever: { $ref: "#/$defs/Never" },
+        refAny: { $ref: "#/$defs/Anything" },
+        refAnyConstrained: { $ref: "#/$defs/Anything", type: "string", minLength: 3 },
+      },
+    });
+    const tool = { name: "bool_tool", description: "bool_tool", parameters: params };
+
+    assert.deepEqual(
+      validateToolArguments(tool, {
+        type: "toolCall",
+        id: "call_bool_ok",
+        name: "bool_tool",
+        arguments: {
+          nested: { allowed: [1, "a"] },
+          emptyArr: [],
+          anyArr: [1, "x", null],
+          refAny: { k: 1 },
+          refAnyConstrained: "abc",
+        },
+      }),
+      {
+        nested: { allowed: [1, "a"] },
+        emptyArr: [],
+        anyArr: [1, "x", null],
+        refAny: { k: 1 },
+        refAnyConstrained: "abc",
+      },
+    );
+
+    for (const [label, badArgs] of [
+      ["nested.forbidden", { nested: { forbidden: "x" } }],
+      ["emptyArr non-empty", { emptyArr: [1, 2] }],
+      ["badTuple", { badTuple: ["ok", 1] }],
+      ["refNever", { refNever: "x" }],
+      ["refAnyConstrained short", { refAnyConstrained: "ab" }],
+    ] as const) {
+      assert.throws(
+        () =>
+          validateToolArguments(tool, {
+            type: "toolCall",
+            id: `call_bool_${label}`,
+            name: "bool_tool",
+            arguments: badArgs,
+          }),
+        `Expected ${label} to be rejected`,
+      );
+    }
+  });
+
+  it("enforces non-primitive const, empty enum: [], and mixed non-primitive enum (#347)", async () => {
+    const { validateToolArguments } = await import("@earendil-works/pi-ai");
+
+    const protoConst = JSON.parse('{"constructor":1,"__proto__":2}') as Record<string, unknown>;
+    const params = convertJsonSchemaToTypebox({
+      type: "object",
+      properties: {
+        objConst: { const: { a: 1, b: [2, 3] } },
+        arrConst: { const: [1, "two"] },
+        protoConst: { const: protoConst },
+        emptyEnum: { enum: [] },
+        typedEmptyEnum: { type: "string", enum: [] },
+        nullableEmptyEnum: { type: ["string", "null"], enum: [] },
+        mixedEnum: { enum: [{ kind: "a" }, [1, 2], "none", null] },
+      },
+    });
+    const props = (params as unknown as { properties: Record<string, Record<string, unknown>> })
+      .properties;
+    // Prototype-key const survives without Memory.Clone stripping constructor/__proto__
+    const convertedProtoConst = props["protoConst"]?.["const"] as Record<string, unknown>;
+    assert.equal(Object.hasOwn(convertedProtoConst, "constructor"), true);
+    assert.equal(Object.hasOwn(convertedProtoConst, "__proto__"), true);
+    // Nullable union keeps Type.Null() first
+    const mixedAnyOf = props["mixedEnum"]?.["anyOf"] as Array<Record<string, unknown>>;
+    assert.equal(mixedAnyOf[0]?.["type"], "null");
+
+    const tool = { name: "ce_tool", description: "ce_tool", parameters: params };
+    assert.deepEqual(
+      validateToolArguments(tool, {
+        type: "toolCall",
+        id: "call_ce_ok",
+        name: "ce_tool",
+        arguments: {
+          objConst: { b: [2, 3], a: 1 },
+          arrConst: [1, "two"],
+          protoConst: JSON.parse('{"constructor":1,"__proto__":2}'),
+          nullableEmptyEnum: null,
+          mixedEnum: { kind: "a" },
+        },
+      }),
+      {
+        objConst: { b: [2, 3], a: 1 },
+        arrConst: [1, "two"],
+        protoConst: JSON.parse('{"constructor":1,"__proto__":2}'),
+        nullableEmptyEnum: null,
+        mixedEnum: { kind: "a" },
+      },
+    );
+    assert.deepEqual(
+      validateToolArguments(tool, {
+        type: "toolCall",
+        id: "call_ce_mixed_null",
+        name: "ce_tool",
+        arguments: { mixedEnum: null },
+      }),
+      { mixedEnum: null },
+    );
+
+    for (const [label, badArgs] of [
+      ["objConst mismatch", { objConst: { a: 2 } }],
+      ["arrConst mismatch", { arrConst: [1, "three"] }],
+      ["protoConst mismatch", { protoConst: { constructor: 1 } }],
+      ["emptyEnum", { emptyEnum: "anything" }],
+      ["typedEmptyEnum", { typedEmptyEnum: "anything" }],
+      ["nullableEmptyEnum non-null", { nullableEmptyEnum: "x" }],
+      ["mixedEnum mismatch", { mixedEnum: { kind: "b" } }],
+    ] as const) {
+      assert.throws(
+        () =>
+          validateToolArguments(tool, {
+            type: "toolCall",
+            id: `call_ce_${label}`,
+            name: "ce_tool",
+            arguments: badArgs,
+          }),
+        `Expected ${label} to be rejected`,
+      );
+    }
+  });
+
+  it("enforces JSON Schema 2020-12 $ref siblings, not, propertyNames, and dependentRequired (#347)", async () => {
+    const { validateToolArguments } = await import("@earendil-works/pi-ai");
+
+    const params = convertJsonSchemaToTypebox({
+      type: "object",
+      $defs: {
+        Id: { type: "string" },
+        StrictId: { type: "string", minLength: 8, pattern: "^[a-z0-9_]+$" },
+        BaseObj: {
+          type: "object",
+          properties: { a: { type: "string" } },
+          required: ["a"],
+        },
+        ClosedObj: {
+          type: "object",
+          properties: { a: { type: "string" } },
+          additionalProperties: false,
+        },
+      },
+      properties: {
+        // Disjoint $ref sibling merges flat onto target
+        disjointRef: {
+          $ref: "#/$defs/Id",
+          minLength: 5,
+          description: "User ID",
+          $comment: "ignored doc meta",
+        },
+        // Overlapping $ref sibling intersects via allOf without loosening target constraints
+        overlapRef: {
+          $ref: "#/$defs/StrictId",
+          minLength: 5,
+          pattern: "^user_",
+        },
+        // Overlapping object $ref sibling merges properties/required via allOf flattening
+        overlapObjRef: {
+          $ref: "#/$defs/BaseObj",
+          properties: { b: { type: "number" } },
+          required: ["b"],
+        },
+        // Structural $ref sibling conflict (type vs const) intersects instead of overwriting type
+        conflictRef: {
+          $ref: "#/$defs/Id",
+          const: 42,
+        },
+        // additionalProperties scope conflict combines via allOf
+        closedConflictRef: {
+          $ref: "#/$defs/ClosedObj",
+          properties: { b: { type: "number" } },
+        },
+        // `not` on typed, untyped, boolean, and object schemas
+        notAdmin: { type: "string", not: { const: "admin" } },
+        notString: { not: { type: "string" } },
+        notFalse: { not: false },
+        notTrue: { not: true },
+        notPair: {
+          type: "object",
+          properties: { a: { type: "string" }, b: { type: "string" } },
+          not: { required: ["a", "b"] },
+        },
+        // `propertyNames` (implicit object, PCRE pattern omitted safely, and boolean false)
+        propNames: { propertyNames: { pattern: "^[a-z]+$", minLength: 2 } },
+        propNamesPcre: { propertyNames: { pattern: "(?i)^[a-z]+$", minLength: 2 } },
+        propNamesEmptyOnly: { propertyNames: false },
+        // `dependentRequired` (implicit object + prototype-key safety)
+        depReq: {
+          properties: {
+            credit_card: { type: "number" },
+            billing_address: { type: "string" },
+          },
+          dependentRequired: { credit_card: ["billing_address"] },
+        },
+        protoDepReq: JSON.parse(
+          '{"dependentRequired":{"__proto__":["a"],"constructor":["b"],"bad":"ignored"}}',
+        ),
+      },
+    });
+
+    const props = (params as unknown as { properties: Record<string, Record<string, unknown>> })
+      .properties;
+    // Disjoint $ref merged flat without unnecessary allOf
+    assert.equal(props["disjointRef"]?.["type"], "string");
+    assert.equal(props["disjointRef"]?.["minLength"], 5);
+    assert.equal(props["disjointRef"]?.["description"], "User ID");
+    assert.equal(Object.hasOwn(props["disjointRef"] ?? {}, "allOf"), false);
+    // Overlapping object $ref flattened both properties and required
+    const overlapObjProps = props["overlapObjRef"]?.["properties"] as Record<string, unknown>;
+    assert.ok(Object.hasOwn(overlapObjProps, "a") && Object.hasOwn(overlapObjProps, "b"));
+    // Proto-safe dependentRequired
+    const protoDepMap = props["protoDepReq"]?.["dependentRequired"] as Record<string, unknown>;
+    assert.equal(Object.getPrototypeOf(protoDepMap), Object.prototype);
+    assert.deepEqual(protoDepMap["__proto__"], ["a"]);
+    assert.deepEqual(protoDepMap["constructor"], ["b"]);
+    assert.equal(Object.hasOwn(protoDepMap, "bad"), false);
+
+    const tool = { name: "kw_tool", description: "kw_tool", parameters: params };
+    assert.deepEqual(
+      validateToolArguments(tool, {
+        type: "toolCall",
+        id: "call_kw_ok",
+        name: "kw_tool",
+        arguments: {
+          disjointRef: "abcde",
+          overlapRef: "user_1234",
+          overlapObjRef: { a: "hi", b: 7 },
+          closedConflictRef: { a: "only-a" },
+          notAdmin: "guest",
+          notString: 42,
+          notFalse: "anything",
+          notPair: { a: "one" },
+          propNames: { ab: 1 },
+          propNamesPcre: { AB: 1 },
+          propNamesEmptyOnly: {},
+          depReq: { credit_card: 123, billing_address: "1 Main" },
+        },
+      }),
+      {
+        disjointRef: "abcde",
+        overlapRef: "user_1234",
+        overlapObjRef: { a: "hi", b: 7 },
+        closedConflictRef: { a: "only-a" },
+        notAdmin: "guest",
+        notString: 42,
+        notFalse: "anything",
+        notPair: { a: "one" },
+        propNames: { ab: 1 },
+        propNamesPcre: { AB: 1 },
+        propNamesEmptyOnly: {},
+        depReq: { credit_card: 123, billing_address: "1 Main" },
+      },
+    );
+
+    for (const [label, badArgs] of [
+      ["disjointRef too short", { disjointRef: "abc" }],
+      ["overlapRef violates target minLength 8", { overlapRef: "user_1" }],
+      ["overlapRef violates target pattern", { overlapRef: "user_123!" }],
+      ["overlapRef violates sibling pattern", { overlapRef: "other_1234" }],
+      ["overlapObjRef missing b", { overlapObjRef: { a: "hi" } }],
+      ["overlapObjRef missing a", { overlapObjRef: { b: 7 } }],
+      ["conflictRef string", { conflictRef: "42" }],
+      ["conflictRef number", { conflictRef: 42 }],
+      ["closedConflictRef extra b", { closedConflictRef: { a: "hi", b: 1 } }],
+      ["notAdmin admin", { notAdmin: "admin" }],
+      ["notString string", { notString: "nope" }],
+      ["notTrue any", { notTrue: 1 }],
+      ["notPair both", { notPair: { a: "x", b: "y" } }],
+      ["propNames uppercase", { propNames: { Bad: 1 } }],
+      ["propNames too short", { propNames: { a: 1 } }],
+      ["propNamesPcre too short", { propNamesPcre: { a: 1 } }],
+      ["propNamesEmptyOnly non-empty", { propNamesEmptyOnly: { a: 1 } }],
+      ["depReq missing billing_address", { depReq: { credit_card: 123 } }],
+    ] as const) {
+      assert.throws(
+        () =>
+          validateToolArguments(tool, {
+            type: "toolCall",
+            id: `call_kw_${label}`,
+            name: "kw_tool",
+            arguments: badArgs,
+          }),
+        `Expected ${label} to be rejected`,
+      );
+    }
+  });
 });
 
 // ── Tool Name Sanitization ────────────────────────────────────────────────────

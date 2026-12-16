@@ -35,6 +35,7 @@ import {
 import {
   orderUnionMembers,
   convertJsonSchemaToTypebox,
+  isValidUnicodePattern,
 } from "../src/schema-convert.js";
 import { Compile } from "typebox/compile";
 import {
@@ -885,6 +886,93 @@ describe("fuzz: orderUnionMembers & convertJsonSchemaToTypebox", () => {
           if (exclusiveMaximum === true && maximum !== undefined) {
             assert.equal(validator.Check(maximum), false);
           }
+        },
+      ),
+      testOptions(),
+    );
+  });
+
+  it("convertJsonSchemaToTypebox compiles cleanly for arbitrary patternProperties, boolean schemas, non-primitive const/enum, $ref siblings, not, propertyNames, and dependentRequired (#347)", () => {
+    const patternKeyArb = fc.oneof(
+      arbitraryString,
+      fc.constantFrom("(?i)^x-", "\\Afoo\\z", "[\\w-\\.]", "^x-[a-z]+$", "__proto__", "constructor"),
+    );
+    const subSchemaArb = fc.oneof(
+      fc.boolean(),
+      fc.constant({ type: "string" }),
+      fc.constant({ type: "number" }),
+    );
+    const depKeyArb = fc.constantFrom("a", "b", "c", "__proto__", "constructor");
+
+    fc.assert(
+      fc.property(
+        fc.uniqueArray(fc.tuple(patternKeyArb, subSchemaArb), {
+          minLength: 1,
+          maxLength: 4,
+          selector: ([k]) => k,
+        }),
+        fc.boolean(),
+        patternKeyArb,
+        fc.array(fc.tuple(depKeyArb, fc.array(depKeyArb, { maxLength: 3 })), { maxLength: 3 }),
+        fc.jsonValue(),
+        (patternEntries, additionalProps, propNamePattern, depEntries, constVal) => {
+          const rawPatternProps = Object.fromEntries(patternEntries);
+          const rawDepReq = Object.fromEntries(depEntries);
+          const hasInvalidPattern = patternEntries.some(([k]) => !isValidUnicodePattern(k));
+
+          const schema: Record<string, unknown> = {
+            type: "object",
+            $defs: {
+              Str: { type: "string", minLength: 2 },
+              Never: false,
+            },
+            patternProperties: rawPatternProps,
+            additionalProperties: additionalProps,
+            propertyNames: { pattern: propNamePattern },
+            dependentRequired: rawDepReq,
+            properties: {
+              forbidden: false,
+              emptyArr: { type: "array", items: false },
+              refSibling: { $ref: "#/$defs/Str", maxLength: 10 },
+              refNever: { $ref: "#/$defs/Never" },
+              notStr: { not: { type: "string" } },
+              emptyEnum: { enum: [] },
+              anyConst: { const: constVal },
+            },
+          };
+
+          const converted = convertJsonSchemaToTypebox(schema) as Record<string, unknown>;
+          assert.doesNotThrow(() => Compile(converted));
+
+          if (hasInvalidPattern && !additionalProps) {
+            assert.equal(
+              Object.hasOwn(converted, "additionalProperties"),
+              false,
+              "additionalProperties: false must be omitted when a non-/u patternProperties key is dropped",
+            );
+          }
+          if (Object.hasOwn(converted, "patternProperties")) {
+            const pp = converted["patternProperties"] as Record<string, unknown>;
+            assert.equal(Object.getPrototypeOf(pp), Object.prototype);
+            for (const key of Object.keys(pp)) {
+              assert.equal(isValidUnicodePattern(key), true);
+            }
+          }
+          if (Object.hasOwn(converted, "dependentRequired")) {
+            assert.equal(
+              Object.getPrototypeOf(converted["dependentRequired"]),
+              Object.prototype,
+            );
+          }
+
+          const validator = Compile(converted);
+          assert.equal(validator.Check({ forbidden: "x" }), false);
+          assert.equal(validator.Check({ emptyArr: [1] }), false);
+          assert.equal(validator.Check({ refNever: 1 }), false);
+          assert.equal(validator.Check({ emptyEnum: "x" }), false);
+          assert.equal(validator.Check({ notStr: "abc" }), false);
+          assert.equal(validator.Check({ refSibling: "a" }), false);
+          assert.equal(validator.Check({ refSibling: "12345678901" }), false);
         },
       ),
       testOptions(),

@@ -45,14 +45,19 @@ function stepJsonPointer(curr: unknown, part: string): unknown {
   return (curr as Record<string, unknown>)[part];
 }
 
-function isSchemaRecord(val: unknown): val is Record<string, unknown> {
+export type RawJsonSchema = Record<string, unknown> | boolean;
+
+function isSchemaTarget(val: unknown): val is RawJsonSchema {
+  if (typeof val === "boolean") {
+    return true;
+  }
   return Boolean(val) && typeof val === "object" && !Array.isArray(val);
 }
 
 function walkJsonPointer(
   root: unknown,
   segments: readonly string[],
-): Record<string, unknown> | undefined {
+): RawJsonSchema | undefined {
   let curr: unknown = root;
   for (const part of segments) {
     curr = stepJsonPointer(curr, part);
@@ -60,7 +65,7 @@ function walkJsonPointer(
       return undefined;
     }
   }
-  return isSchemaRecord(curr) ? curr : undefined;
+  return isSchemaTarget(curr) ? curr : undefined;
 }
 
 function isDefsPointer(parts: readonly string[]): boolean {
@@ -69,8 +74,8 @@ function isDefsPointer(parts: readonly string[]): boolean {
 
 function resolveFromRootDefs(
   parts: readonly string[],
-  rootDefs: Record<string, Record<string, unknown>> | undefined,
-): Record<string, unknown> | undefined {
+  rootDefs: Record<string, RawJsonSchema> | undefined,
+): RawJsonSchema | undefined {
   const defName = parts[1];
   if (!rootDefs || defName === undefined) {
     return undefined;
@@ -90,12 +95,12 @@ function unescapeLiteralPointer(segment: string): string {
 
 function resolvePointerParts(
   parts: readonly string[],
-  rootDefs: Record<string, Record<string, unknown>> | undefined,
+  rootDefs: Record<string, RawJsonSchema> | undefined,
   rootSchema: Record<string, unknown>,
-): Record<string, unknown> | undefined {
+): RawJsonSchema | undefined {
   if (isDefsPointer(parts)) {
     const defTarget = resolveFromRootDefs(parts, rootDefs);
-    if (defTarget) {
+    if (defTarget !== undefined) {
       return defTarget;
     }
   }
@@ -109,9 +114,9 @@ function resolvePointerParts(
  */
 function resolveDecodedTokens(
   ref: string,
-  rootDefs: Record<string, Record<string, unknown>> | undefined,
+  rootDefs: Record<string, RawJsonSchema> | undefined,
   rootSchema: Record<string, unknown>,
-): Record<string, unknown> | undefined {
+): RawJsonSchema | undefined {
   const parts = ref
     .slice(2)
     .split("/")
@@ -126,9 +131,9 @@ function resolveDecodedTokens(
  */
 function resolveLiteralTokens(
   ref: string,
-  rootDefs: Record<string, Record<string, unknown>> | undefined,
+  rootDefs: Record<string, RawJsonSchema> | undefined,
   rootSchema: Record<string, unknown>,
-): Record<string, unknown> | undefined {
+): RawJsonSchema | undefined {
   const parts = ref
     .slice(2)
     .split("/")
@@ -143,9 +148,9 @@ function resolveLiteralTokens(
  */
 function resolveWholeFragment(
   ref: string,
-  rootDefs: Record<string, Record<string, unknown>> | undefined,
+  rootDefs: Record<string, RawJsonSchema> | undefined,
   rootSchema: Record<string, unknown>,
-): Record<string, unknown> | undefined {
+): RawJsonSchema | undefined {
   let fragment: string;
   try {
     fragment = decodeURIComponent(ref.slice(2));
@@ -160,16 +165,16 @@ function resolveWholeFragment(
  * and the root schema itself.
  *
  * Supports `#`, `#/$defs/<name>`, `#/definitions/<name>`, and arbitrary RFC 6901
- * JSON Pointers into either, in every fragment encoding a server may emit: decoded
- * tokens (RFC 6901 §6, ajv's order), raw tokens (an unencoded literal "%"), and a
- * whole-fragment decode ("%2F" as a separator). Returns undefined when the reference
- * cannot be resolved.
+ * JSON Pointers into either (including boolean schemas `true` / `false`), in every
+ * fragment encoding a server may emit: decoded tokens (RFC 6901 §6, ajv's order),
+ * raw tokens (an unencoded literal "%"), and a whole-fragment decode ("%2F" as a
+ * separator). Returns undefined when the reference cannot be resolved.
  */
 export function resolveRefTarget(
   ref: string,
-  rootDefs: Record<string, Record<string, unknown>> | undefined,
+  rootDefs: Record<string, RawJsonSchema> | undefined,
   rootSchema: Record<string, unknown>,
-): Record<string, unknown> | undefined {
+): RawJsonSchema | undefined {
   if (ref === "#") {
     return rootSchema;
   }
