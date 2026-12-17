@@ -7,7 +7,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Fixed
-- Tool ordering now also sorts MCP tools in mid-conversation `messages` / `input` blocks in the same provider payload as top-level `tools`, instead of returning early after the top-level sort.
+- Sort owned MCP tools in mid-conversation tool updates across `openai-completions` (`messages[].tools`), `anthropic-messages` (`messages[].content[]` `tool_addition` / `tool_removal` blocks with outer `cache_control` pinned to its slot), `openai-responses` / `azure-openai-responses` / `openai-codex-responses` (`input[]` `additional_tools` and paired `tool_search_call` / `tool_search_output` items preserving shared `call_id`), and `pi-messages` (`context.messages[].toolsRemoved` alongside `toolsAdded`), and stop returning early after sorting top-level `payload.tools` so both top-level and mid-conversation tool blocks are normalized in the same provider request (#346).
 
 ## [1.16.19] - 2026-12-16
 

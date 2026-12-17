@@ -3507,7 +3507,7 @@ describe("ToolBridge", () => {
     assert.equal(bridge.orderPayloadTools(ordered), ordered, "An ordered pi-messages payload is returned as is");
   });
 
-  it("orders nested mid-conversation tools even when top-level tools were already sorted in the same payload", async () => {
+  it("orders nested mid-conversation tools even when top-level tools are also sorted in the same payload", async () => {
     const settings = { toolPrefix: "mcp", requestTimeoutMs: 30000, maxRetries: 5 };
     const bridge = new ToolBridge(settings, {
       registerTool: () => {},
@@ -3556,6 +3556,11 @@ describe("ToolBridge", () => {
       ordered.context.messages[0]?.toolsAdded.map((tool) => tool.name),
       ["mcp_db_a_tool", "mcp_db_z_tool"],
       "Nested mid-conversation toolsAdded is sorted in the same payload as top-level tools",
+    );
+    assert.equal(
+      bridge.orderPayloadTools(ordered),
+      ordered,
+      "Re-running orderPayloadTools on the combined ordered payload returns the same reference",
     );
   });
 
