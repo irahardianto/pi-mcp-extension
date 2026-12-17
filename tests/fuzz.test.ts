@@ -1266,15 +1266,48 @@ describe("fuzz: ToolBridge deterministic active & payload ordering (#278)", () =
               })),
               { name: "__pi_deferred_placeholder__" },
             ],
+            messages: [
+              {
+                role: "system",
+                content: [
+                  { type: "text", text: "mid-convo update" },
+                  ...scrambledPayloadNames.map((name, idx) => ({
+                    type: "tool_addition",
+                    tool: { type: "tool_definition", definition: { name } },
+                    ...(idx === scrambledPayloadNames.length - 1
+                      ? { cache_control: { type: "ephemeral" } }
+                      : {}),
+                  })),
+                ],
+              },
+            ],
           };
           const orderedAnthropic = runA.bridge.orderPayloadTools(anthropicPayload) as {
             tools: Array<{ name: string; cache_control?: unknown }>;
+            messages: [
+              {
+                content: Array<{
+                  type: string;
+                  tool?: { definition?: { name: string } };
+                  cache_control?: unknown;
+                }>;
+              },
+            ];
           };
           assert.equal(runA.bridge.orderPayloadTools(orderedAnthropic), orderedAnthropic);
           assert.equal(orderedAnthropic.tools.at(-1)?.name, "__pi_deferred_placeholder__");
           assert.deepEqual(orderedAnthropic.tools.at(-2)?.cache_control, { type: "ephemeral" });
           assert.deepEqual(
             orderedAnthropic.tools.slice(1, 1 + allOwnedSorted.length).map((t) => t.name),
+            allOwnedSorted,
+          );
+          assert.deepEqual(orderedAnthropic.messages[0].content.at(-1)?.cache_control, {
+            type: "ephemeral",
+          });
+          assert.deepEqual(
+            orderedAnthropic.messages[0].content
+              .slice(2, 2 + allOwnedSorted.length)
+              .map((block) => block.tool?.definition?.name),
             allOwnedSorted,
           );
 
@@ -1286,15 +1319,93 @@ describe("fuzz: ToolBridge deterministic active & payload ordering (#278)", () =
                 ? { cache_control: { type: "ephemeral" } }
                 : {}),
             })),
+            messages: [
+              {
+                role: "system",
+                tools: scrambledPayloadNames.map((name) => ({
+                  type: "function",
+                  function: { name },
+                })),
+              },
+            ],
           };
           const orderedChat = runA.bridge.orderPayloadTools(chatPayload) as {
             tools: Array<{ function: { name: string }; cache_control?: unknown }>;
+            messages: [{ tools: Array<{ function: { name: string } }> }];
           };
           assert.equal(runA.bridge.orderPayloadTools(orderedChat), orderedChat);
           assert.deepEqual(orderedChat.tools.at(-1)?.cache_control, { type: "ephemeral" });
           assert.deepEqual(
             orderedChat.tools.slice(1, 1 + allOwnedSorted.length).map((t) => t.function.name),
             allOwnedSorted,
+          );
+          assert.deepEqual(
+            orderedChat.messages[0].tools
+              .slice(1, 1 + allOwnedSorted.length)
+              .map((t) => t.function.name),
+            allOwnedSorted,
+          );
+
+          const expectedPayloadNames = [
+            scrambledPayloadNames[0]!,
+            ...allOwnedSorted,
+            ...scrambledPayloadNames.slice(1 + allOwnedSorted.length),
+          ];
+          const responsesCallId = "pi_tool_load_fuzz";
+          const responsesPayload = {
+            tools: scrambledPayloadNames.map((name) => ({ type: "function", name })),
+            input: [
+              {
+                type: "additional_tools",
+                role: "developer",
+                tools: scrambledPayloadNames.map((name) => ({ type: "function", name })),
+              },
+              {
+                type: "tool_search_call",
+                call_id: responsesCallId,
+                execution: "client",
+                status: "completed",
+                arguments: {
+                  query: scrambledPayloadNames.join(" "),
+                  limit: scrambledPayloadNames.length,
+                },
+              },
+              {
+                type: "tool_search_output",
+                call_id: responsesCallId,
+                execution: "client",
+                status: "completed",
+                tools: scrambledPayloadNames.map((name) => ({
+                  type: "function",
+                  name,
+                  defer_loading: true,
+                })),
+              },
+            ],
+          };
+          const orderedResponses = runA.bridge.orderPayloadTools(responsesPayload) as {
+            tools: Array<{ name: string }>;
+            input: [
+              { tools: Array<{ name: string }> },
+              { call_id: string; arguments: { query: string; limit: number } },
+              { call_id: string; tools: Array<{ name: string }> },
+            ];
+          };
+          assert.equal(runA.bridge.orderPayloadTools(orderedResponses), orderedResponses);
+          assert.deepEqual(
+            orderedResponses.tools.map((t) => t.name),
+            expectedPayloadNames,
+          );
+          assert.deepEqual(
+            orderedResponses.input[0].tools.map((t) => t.name),
+            expectedPayloadNames,
+          );
+          assert.equal(orderedResponses.input[1].call_id, responsesCallId);
+          assert.equal(orderedResponses.input[2].call_id, responsesCallId);
+          assert.equal(orderedResponses.input[1].arguments.query, expectedPayloadNames.join(" "));
+          assert.deepEqual(
+            orderedResponses.input[2].tools.map((t) => t.name),
+            expectedPayloadNames,
           );
 
           const searchGroup = { googleSearch: {} };
@@ -1352,6 +1463,7 @@ describe("fuzz: ToolBridge deterministic active & payload ordering (#278)", () =
                   role: "system",
                   content: "sys",
                   toolsAdded: scrambledPayloadNames.map((name) => ({ name })),
+                  toolsRemoved: scrambledPayloadNames.map((name) => ({ name })),
                   timestamp: 0,
                 },
                 userMessage,
@@ -1359,12 +1471,23 @@ describe("fuzz: ToolBridge deterministic active & payload ordering (#278)", () =
             },
           };
           const orderedPiMessages = runA.bridge.orderPayloadTools(piMessagesPayload) as {
-            context: { messages: [{ toolsAdded: Array<{ name: string }> }, unknown] };
+            context: {
+              messages: [
+                { toolsAdded: Array<{ name: string }>; toolsRemoved: Array<{ name: string }> },
+                unknown,
+              ];
+            };
           };
           assert.equal(runA.bridge.orderPayloadTools(orderedPiMessages), orderedPiMessages);
           assert.equal(orderedPiMessages.context.messages[1], userMessage);
           assert.deepEqual(
             orderedPiMessages.context.messages[0].toolsAdded
+              .slice(1, 1 + allOwnedSorted.length)
+              .map((t) => t.name),
+            allOwnedSorted,
+          );
+          assert.deepEqual(
+            orderedPiMessages.context.messages[0].toolsRemoved
               .slice(1, 1 + allOwnedSorted.length)
               .map((t) => t.name),
             allOwnedSorted,
