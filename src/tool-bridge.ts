@@ -197,6 +197,14 @@ export class ToolBridge {
    * `pi.getAllTools()` are never misclassified as foreign tools (#332).
    */
   private readonly bridgeRegisteredNames = new Set<string>();
+  /**
+   * Every Pi tool name owned by this bridge during the current session (including tools later
+   * withdrawn by `tools/list_changed`, displaced by a cross-server collision, or removed with
+   * their server). Cleared by `resetSessionState()` so `orderPayloadTools()` keeps sorting
+   * historical `tools` / `toolsAdded` declarations and mid-conversation `tool_removal` /
+   * `toolsRemoved` blocks without flipping an earlier prompt prefix mid-session (#346).
+   */
+  private readonly sessionOwnedToolNames = new Set<string>();
   /** Live registration inputs by Pi tool name so displaced cross-server incumbents can be rebound (#331). */
   private readonly liveToolBindings = new Map<string, Omit<RegisterToolParams, "piName">>();
   /** Unhashed `<prefix>_<server>_<tool>` ownership kept across transient withdrawals/stops (#331). */
@@ -470,20 +478,26 @@ export class ToolBridge {
    * Order this bridge's tools in an outgoing provider payload the same way they are ordered in
    * Pi's active list — across top-level `tools` (Anthropic, OpenAI Chat Completions & Responses,
    * Mistral), AWS Bedrock Converse `toolConfig.tools`, Google/Vertex
-   * `config.tools[].functionDeclarations`, and `pi-messages` `context.messages[].toolsAdded` —
-   * and return the payload untouched when they already are. Only entries this bridge owns move,
-   * and only among the slots they already occupy: another extension's tool and Pi's reserved
-   * trailing declarations (`__pi_deferred_placeholder__`, `cachePoint`, non-function Gemini tool
-   * groups, non-system messages) keep their positions.
+   * `config.tools[].functionDeclarations`, `pi-messages` `context.messages[]`
+   * (`toolsAdded` / `toolsRemoved`), `openai-completions` mid-conversation `messages[].tools`,
+   * `anthropic-messages` mid-conversation `messages[].content[]` (`tool_addition` /
+   * `tool_removal`), and Responses `input[]` (`additional_tools` and paired `tool_search_call` /
+   * `tool_search_output`) — and return the payload untouched when they already are. Only entries
+   * owned by this bridge during the current session move (including tools later withdrawn,
+   * displaced, or removed with their server, so historical declarations and mid-conversation
+   * removals keep their deterministic order until `resetSessionState()`), and only among the
+   * slots they already occupy: another extension's tool and Pi's reserved trailing declarations
+   * (`__pi_deferred_placeholder__`, `cachePoint`, non-function Gemini tool groups, non-system
+   * messages) keep their positions.
    *
    * WHY: request tool arrays are not built from the active list — Pi replays the transcript's
    * tool declarations in first-appearance order and emits no delta for a pure reorder, so a
    * server that connects after the first turn leaves its tools at the end, in connect order.
    * Sorting the payload makes the declared tools a function of the tool set, so the prompt head
-   * stays stable across sessions and a server-side prefix cache keeps its KV entries (#278).
+   * stays stable across sessions and a server-side prefix cache keeps its KV entries (#278, #346).
    */
   orderPayloadTools(payload: unknown): unknown {
-    return orderPayloadToolEntries(payload, (name) => this.toolOwners.has(name));
+    return orderPayloadToolEntries(payload, (name) => this.sessionOwnedToolNames.has(name));
   }
 
   /** Deactivate all Pi tools belonging to a server (called on disconnect). */
@@ -560,6 +574,7 @@ export class ToolBridge {
     this.baseNameCandidates.clear();
     this.collidedBaseServers.clear();
     this.toolOwners.clear();
+    this.sessionOwnedToolNames.clear();
     this.serverToolNames.clear();
     this.directToolNames.clear();
     this.registeredDefinitions.clear();
@@ -1048,6 +1063,7 @@ export class ToolBridge {
       onAuthError: (srv, err) => this.onAuthError?.(srv, err),
     });
     this.bridgeRegisteredNames.add(piName);
+    this.sessionOwnedToolNames.add(piName);
     this.liveToolBindings.set(piName, { serverName, tool, client, exposure, namespace });
     this.registeredDefinitions.set(piName, definition);
     this.pi.registerTool(definition);

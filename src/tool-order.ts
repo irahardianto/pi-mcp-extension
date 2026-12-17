@@ -272,6 +272,11 @@ function isPairedToolSearchCall(
 /**
  * Update a paired preceding Responses `tool_search_call` whose `arguments.query` equals the
  * pre-sort space-joined tool names, keeping the shared `call_id` intact.
+ *
+ * WHY: `pi-ai` derives `call_id` from a private `shortHash` over an internal transcript index
+ * (`system:${msgIndex}`) that is not recoverable from the Responses wire payload. Preserving
+ * the shared `call_id` keeps pair validation and intra-session KV prefix caching intact across
+ * turns and resumes without mutating already-ordered payloads (#346).
  */
 function reorderPairedToolSearchCall(
   prev: unknown,

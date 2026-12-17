@@ -3564,6 +3564,134 @@ describe("ToolBridge", () => {
     );
   });
 
+  it("keeps sorting historical declarations and mid-conversation removals after tools are withdrawn, displaced, or removed until resetSessionState", async () => {
+    const settings = { toolPrefix: "mcp", requestTimeoutMs: 30000, maxRetries: 5 };
+    let activeTools: string[] = [];
+    const bridge = new ToolBridge(settings, {
+      registerTool: () => {},
+      getActiveTools: () => activeTools,
+      setActiveTools: (names: string[]) => {
+        activeTools = names;
+      },
+    });
+    const clientWith = (toolNames: readonly string[]): Client =>
+      ({
+        request: async () => ({
+          tools: toolNames.map((name) => ({ name, inputSchema: { type: "object" } })),
+        }),
+      }) as unknown as Client;
+
+    // 1. Register tools on server "db", then withdraw one via tools/list_changed and remove "db".
+    await bridge.refreshTools("db", clientWith(["a_tool", "m_tool", "z_tool"]));
+    await bridge.refreshTools("db", clientWith(["a_tool"]));
+    bridge.removeServerTools("db");
+
+    // 2. Register a colliding base name on "my-srv" and displace it with "my_srv".
+    await bridge.refreshTools("my-srv", clientWith(["run"]));
+    await bridge.refreshTools("my_srv", clientWith(["run"]));
+    const displacedBaseName = "mcp_my_srv_run";
+    const hashedName = activeTools.find(
+      (name) => name.startsWith(`${displacedBaseName}_`) && name !== displacedBaseName,
+    );
+    assert.ok(hashedName, "Displaced incumbent received a deterministic hashed name");
+
+    const cache = { type: "ephemeral" };
+    interface RemovalBlock {
+      type: "tool_removal";
+      tool: { type: "tool_reference"; name: string };
+      cache_control?: { type: string };
+    }
+    const anthropicPayload: {
+      model: string;
+      tools: Array<{ name: string; input_schema: { type: string }; cache_control?: { type: string } }>;
+      messages: Array<{ role: "system"; content: RemovalBlock[] }>;
+    } = {
+      model: "claude-sonnet-4-6",
+      tools: [
+        { name: "mcp_db_z_tool", input_schema: { type: "object" } },
+        { name: "mcp_db_a_tool", input_schema: { type: "object" }, cache_control: cache },
+      ],
+      messages: [
+        {
+          role: "system",
+          content: [
+            { type: "tool_removal", tool: { type: "tool_reference", name: "mcp_db_z_tool" } },
+            { type: "tool_removal", tool: { type: "tool_reference", name: "mcp_db_m_tool" } },
+            {
+              type: "tool_removal",
+              tool: { type: "tool_reference", name: "mcp_db_a_tool" },
+              cache_control: cache,
+            },
+          ],
+        },
+        {
+          role: "system",
+          content: [
+            { type: "tool_removal", tool: { type: "tool_reference", name: hashedName } },
+            { type: "tool_removal", tool: { type: "tool_reference", name: displacedBaseName } },
+          ],
+        },
+      ],
+    };
+
+    const orderedAnthropic = bridge.orderPayloadTools(anthropicPayload) as typeof anthropicPayload;
+    assert.deepEqual(
+      orderedAnthropic.tools.map((t) => t.name),
+      ["mcp_db_a_tool", "mcp_db_z_tool"],
+      "Historical top-level tools stay sorted after server removal",
+    );
+    assert.equal(orderedAnthropic.tools[1]?.cache_control, cache);
+    assert.deepEqual(
+      orderedAnthropic.messages[0]?.content.map((b) => [b.tool.name, b.cache_control]),
+      [
+        ["mcp_db_a_tool", undefined],
+        ["mcp_db_m_tool", undefined],
+        ["mcp_db_z_tool", cache],
+      ],
+      "Mid-conversation tool_removal blocks stay sorted for withdrawn and removed tools",
+    );
+    assert.deepEqual(
+      orderedAnthropic.messages[1]?.content.map((b) => b.tool.name),
+      [displacedBaseName, hashedName].sort(),
+      "Displaced base name stays sorted alongside hashed name in mid-conversation removals",
+    );
+
+    const piMessagesPayload = {
+      model: "claude-sonnet-4-6",
+      context: {
+        messages: [
+          {
+            role: "system",
+            content: "",
+            toolsAdded: [{ name: "mcp_db_z_tool" }, { name: "mcp_db_a_tool" }],
+            toolsRemoved: [
+              { name: "mcp_db_z_tool" },
+              { name: "mcp_db_m_tool" },
+              { name: "mcp_db_a_tool" },
+            ],
+          },
+        ],
+      },
+    };
+    const orderedPi = bridge.orderPayloadTools(piMessagesPayload) as typeof piMessagesPayload;
+    assert.deepEqual(
+      orderedPi.context.messages[0]?.toolsAdded.map((t) => t.name),
+      ["mcp_db_a_tool", "mcp_db_z_tool"],
+    );
+    assert.deepEqual(
+      orderedPi.context.messages[0]?.toolsRemoved.map((t) => t.name),
+      ["mcp_db_a_tool", "mcp_db_m_tool", "mcp_db_z_tool"],
+    );
+
+    // After a non-reload session reset, retired names from the prior session are no longer owned.
+    bridge.resetSessionState();
+    assert.equal(
+      bridge.orderPayloadTools(anthropicPayload),
+      anthropicPayload,
+      "resetSessionState clears sessionOwnedToolNames so prior-session tools are not touched in a new session",
+    );
+  });
+
   it("re-orders active owned tools on orderActiveTools without re-activating inactive tools or writing when ordered", async () => {
     const settings = { toolPrefix: "mcp", requestTimeoutMs: 30000, maxRetries: 5 };
     let activeTools: string[] = ["bash"];

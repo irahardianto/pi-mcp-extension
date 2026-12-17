@@ -136,9 +136,11 @@ flowchart TD
   mid-conversation `messages[].tools`, `anthropic-messages` `messages[].content[]`
   (`tool_addition` / `tool_removal`), and Responses `input[]` (`additional_tools` and paired
   `tool_search_call` / `tool_search_output` preserving shared `call_id`), normalizing top-level
-  and mid-conversation channels in the same request (keeping any slot-level `cache_control`
-  breakpoint, trailing `cachePoint`, non-function Gemini tool groups, and non-system
-  messages in place) — Pi builds outgoing tool declarations from the transcript's
+  and mid-conversation channels in the same request and retaining session-scoped tool ownership
+  until `resetSessionState()` so historical declarations and mid-conversation removals stay
+  ordered even after withdrawal, collision displacement, or server removal (keeping any slot-level
+  `cache_control` breakpoint, trailing `cachePoint`, non-function Gemini tool groups, and
+  non-system messages in place) — Pi builds outgoing tool declarations from the transcript's
   first-appearance order, which a pure reorder never updates. The order is therefore a
   function of the tool set rather than eager-connect timing (#278, #346).
 - **ResourceBridge** lazily caches each server's `resources/list` + `resources/templates/list`
