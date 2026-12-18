@@ -36,6 +36,7 @@ import {
   terminateStdioTree,
 } from "./stdio-process.js";
 import { createTransport } from "./transport-factory.js";
+import { instrumentSessionRequests, restartExpiredSession, terminateHttpSession } from "./http-session.js";
 import {
   classifyClientError,
   classifyConnectFailure,
@@ -905,6 +906,10 @@ export class ServerManager {
       });
       this._startHealthCheck(server, timeoutMs, signal, cwd);
       this._wireDisconnectRecovery(server, client, signal, cwd);
+      instrumentSessionRequests(client, transport, {
+        getClient: () => server.client,
+        reconnect: () => this._restartExpiredSession(server, cwd),
+      });
     } catch (err) {
       await this._handleConnectFailure({
         server,
@@ -1035,6 +1040,15 @@ export class ServerManager {
     return this._connect(server, server.cwd ?? cwd, signal, corruptStateRecovered);
   }
 
+  private _restartExpiredSession(server: ManagedServer, cwd: string): Promise<void> {
+    return restartExpiredSession({
+      server,
+      shutdown: () => this._shutdown(server),
+      start: () => this.startServer(server.name, server.cwd ?? cwd),
+      cancelled: () => new AuthCancelledError(server.name),
+    });
+  }
+
   /** Tear down a server that died or stopped responding, then reconnect. */
   private async _recover(server: ManagedServer, cwd: string): Promise<void> {
     const recoveryGeneration = (server.generation ?? 0) + 1;
@@ -1092,6 +1106,7 @@ export class ServerManager {
     server.transport = undefined;
     server.childPid = null;
 
+    await terminateHttpSession(transport);
     await Promise.allSettled([
       client?.close(),
       terminateStdioTree(pid, transport),

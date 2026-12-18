@@ -227,8 +227,16 @@ While `ready`, three independent recovery paths exist:
 
 `_recover()` shuts the server down, bumps its `generation`, and reconnects on a
 microtask; the generation guard prevents a stop during cleanup from being resurrected.
+Stateful Streamable HTTP requests rejected with HTTP 404 share one fresh initialization
+and are replayed once on the replacement client; the wait ends on the caller's abort or
+request timeout. A second 404 or a stateless 404 is returned to the caller. Retained tool
+closures route requests to the current client. A request still in flight on the old
+client when it closes fails with "Connection closed" and is not replayed, because the
+server may already have accepted it.
+
 `_shutdown()` aborts the controller, clears the retry and health timers, resets `state`,
-deactivates tools, closes the client, and — for stdio — runs
+deactivates tools, sends a best-effort session DELETE for stateful Streamable HTTP
+(bounded to one second), closes the client, and — for stdio — runs
 `ensurePidTerminated()` (SIGTERM → bounded wait → SIGKILL, for the PIDs that accept a signal)
 and then `destroyStdioStreams()`.
 While any live `stdio` `ChildProcess` is running, `instrumentStdioTransport()` also tracks its PID
