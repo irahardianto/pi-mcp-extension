@@ -4,10 +4,13 @@ import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { Value } from "typebox/value";
 import extension from "../src/index.js";
 import { acquireAuthLock, AuthLockError, AuthRequiredError, getAuthStatus, McpOAuthProvider } from "../src/oauth-provider.js";
 import { AuthCancelledError, McpError } from "../src/errors.js";
 import { formatMcpConnectError, formatConnectSuccess, registerManagementTools, type ManagementToolDeps } from "../src/register-tools.js";
+import { ResourceBridge } from "../src/resource-bridge.js";
 import { buildToolName } from "../src/tool-names.js";
 import { createMockExtension, createMockContext } from "./helpers/mock-extension.js";
 
@@ -1630,4 +1633,326 @@ await server.connect(new StdioServerTransport());
     await mockExt.events.get("session_shutdown")?.({}, ctx);
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+it("exposes TypeBox outputSchema and structuredContent on mcp_read_resource for codemode (#341)", async () => {
+  const TINY_PNG =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const mockExt = createMockExtension();
+  const resources = new ResourceBridge();
+  const resourceMap: Record<string, { contents: unknown[] }> = {
+    "res://text": {
+      contents: [{ uri: "res://text", mimeType: "text/plain", text: "Hello resource" }],
+    },
+    "res://empty": {
+      contents: [{ uri: "res://empty", mimeType: "text/plain", text: "" }],
+    },
+    "res://image": {
+      contents: [{ uri: "res://image", mimeType: "image/png", blob: TINY_PNG }],
+    },
+    "res://mixed": {
+      contents: [
+        { uri: "res://mixed", mimeType: "text/plain", text: "Diagram caption" },
+        { uri: "res://mixed", mimeType: "image/png", blob: TINY_PNG },
+      ],
+    },
+    "res://binary": {
+      contents: [{ uri: "res://binary", mimeType: "application/octet-stream", blob: "AAECAwQ=" }],
+    },
+  };
+  const readyClient = {
+    getServerCapabilities: () => ({ resources: {} }),
+    readResource: async ({ uri }: { uri: string }) => {
+      const entry = resourceMap[uri];
+      if (!entry) throw new Error(`Unknown resource: ${uri}`);
+      return entry;
+    },
+  } as unknown as Client;
+  const plainClient = {
+    getServerCapabilities: () => ({}),
+  } as unknown as Client;
+  const servers = new Map([
+    ["docs", { name: "docs", state: "ready", client: readyClient }],
+    ["plain", { name: "plain", state: "ready", client: plainClient }],
+    ["stopped", { name: "stopped", state: "stopped", client: undefined }],
+  ]);
+  const deps = {
+    manager: {
+      getAllServers: () => [...servers.values()],
+      getServer: (name: string) => servers.get(name),
+      resolveRequestTimeoutMs: () => 1000,
+    },
+    coordinator: {},
+    bridge: {},
+    resources,
+    getProvenance: () => ({ origins: {}, extensionServers: [], projectConfigPath: "", projectConfigIncluded: false }),
+  } as unknown as ManagementToolDeps;
+
+  registerManagementTools(mockExt.api, deps);
+  const readResource = mockExt.tools.get("mcp_read_resource");
+  assert.ok(readResource?.outputSchema, "mcp_read_resource must declare outputSchema");
+  assert.equal(readResource.exposure, undefined, "mcp_read_resource must stay direct/callable from codemode");
+
+  const cases = [
+    {
+      uri: "res://text",
+      expectedContent: [{ type: "text", text: "Hello resource" }],
+    },
+    {
+      uri: "res://empty",
+      expectedContent: [{ type: "text", text: "" }],
+    },
+    {
+      uri: "res://image",
+      expectedContent: [{ type: "image", data: TINY_PNG, mimeType: "image/png" }],
+    },
+    {
+      uri: "res://mixed",
+      expectedContent: [
+        { type: "text", text: "Diagram caption" },
+        { type: "image", data: TINY_PNG, mimeType: "image/png" },
+      ],
+    },
+    {
+      uri: "res://binary",
+      expectedContent: [{ type: "text", text: "[Binary resource: res://binary (application/octet-stream, 5 bytes)]" }],
+    },
+  ];
+
+  for (const { uri, expectedContent } of cases) {
+    const result = await readResource.execute("", { server: "docs", uri });
+    assert.deepEqual(result.content, expectedContent);
+    assert.deepEqual(result.details, {});
+    assert.ok(
+      Value.Check(readResource.outputSchema, result.structuredContent),
+      `structuredContent for ${uri} must match outputSchema`,
+    );
+    assert.deepEqual(result.structuredContent, {
+      server: "docs",
+      uri,
+      content: expectedContent,
+    });
+  }
+
+  // Empty text and image-only resources remain distinct in structuredContent.
+  const emptyRes = await readResource.execute("", { server: "docs", uri: "res://empty" });
+  const imageRes = await readResource.execute("", { server: "docs", uri: "res://image" });
+  assert.notDeepEqual(emptyRes.structuredContent, imageRes.structuredContent);
+
+  // Schema rejects malformed content entries.
+  assert.equal(Value.Check(readResource.outputSchema, { server: "docs", uri: "res://x", content: [{ type: "audio" }] }), false);
+
+  // Existing error and cancellation behavior is preserved.
+  const aborted = new AbortController();
+  aborted.abort();
+  await assert.rejects(
+    readResource.execute("", { server: "docs", uri: "res://text" }, aborted.signal),
+    (err: unknown) => err instanceof AuthCancelledError && err.message.includes("docs"),
+  );
+  await assert.rejects(
+    readResource.execute("", { server: "missing", uri: "res://text" }),
+    /Unknown MCP server name/,
+  );
+  await assert.rejects(
+    readResource.execute("", { server: "stopped", uri: "res://text" }),
+    /is not connected/,
+  );
+  await assert.rejects(
+    readResource.execute("", { server: "plain", uri: "res://text" }),
+    (err: unknown) => err instanceof McpError && err.code === "protocol" && /does not expose MCP resources/.test(err.message),
+  );
+  await assert.rejects(
+    readResource.execute("", { server: "docs", uri: "res://missing" }),
+    /MCP resource request failed for docs/,
+  );
+});
+
+it("exposes TypeBox outputSchema and JSON-clean structuredContent on mcp_list_resources (#341)", async () => {
+  const mockExt = createMockExtension();
+  const resources = new ResourceBridge();
+  const docsClient = {
+    getServerCapabilities: () => ({ resources: {} }),
+    listResources: async () => ({
+      resources: [
+        {
+          uri: "res://guide",
+          name: "guide",
+          description: "User guide",
+          mimeType: "text/markdown",
+        },
+        {
+          uri: "res://minimal",
+          name: "minimal",
+        },
+      ],
+    }),
+    listResourceTemplates: async () => ({
+      resourceTemplates: [
+        {
+          uriTemplate: "res://item/{id}",
+          name: "item",
+          description: "Item by id",
+          mimeType: "application/json",
+        },
+        {
+          uriTemplate: "res://raw/{name}",
+          name: "raw",
+        },
+      ],
+    }),
+  } as unknown as Client;
+  const plainClient = {
+    getServerCapabilities: () => ({}),
+  } as unknown as Client;
+  const failingClient = {
+    getServerCapabilities: () => ({ resources: {} }),
+    listResources: async () => {
+      throw new Error("catalog boom");
+    },
+    listResourceTemplates: async () => ({ resourceTemplates: [] }),
+  } as unknown as Client;
+  const servers = new Map([
+    ["docs", { name: "docs", state: "ready", client: docsClient }],
+    ["plain", { name: "plain", state: "ready", client: plainClient }],
+    ["broken", { name: "broken", state: "ready", client: failingClient }],
+    ["stopped", { name: "stopped", state: "stopped", client: undefined }],
+  ]);
+  const deps = {
+    manager: {
+      getAllServers: () => [...servers.values()],
+      getServer: (name: string) => servers.get(name),
+      resolveRequestTimeoutMs: () => 1000,
+    },
+    coordinator: {},
+    bridge: {},
+    resources,
+    getProvenance: () => ({ origins: {}, extensionServers: [], projectConfigPath: "", projectConfigIncluded: false }),
+  } as unknown as ManagementToolDeps;
+
+  registerManagementTools(mockExt.api, deps);
+  const listResources = mockExt.tools.get("mcp_list_resources");
+  assert.ok(listResources?.outputSchema, "mcp_list_resources must declare outputSchema");
+  assert.equal(listResources.exposure, undefined, "mcp_list_resources must stay direct/callable from codemode");
+
+  const all = await listResources.execute("", {});
+  const parsedAll = JSON.parse(all.content[0].text) as {
+    servers: Array<{
+      server: string;
+      resources: Array<Record<string, unknown>>;
+      templates: Array<Record<string, unknown>>;
+      resourcesUnsupported?: boolean;
+      error?: string;
+    }>;
+    stoppedServers: string[];
+  };
+  assert.deepEqual(all.details, {});
+  assert.ok(
+    Value.Check(listResources.outputSchema, all.structuredContent),
+    "structuredContent for all servers must match outputSchema",
+  );
+  assert.deepEqual(all.structuredContent, parsedAll);
+
+  const structuredAll: typeof parsedAll = all.structuredContent;
+  assert.deepEqual(structuredAll.stoppedServers, ["stopped"]);
+  const docsRow = structuredAll.servers.find((row) => row.server === "docs");
+  assert.ok(docsRow);
+  assert.deepEqual(docsRow.resources, [
+    { uri: "res://guide", name: "guide", description: "User guide", mimeType: "text/markdown" },
+    { uri: "res://minimal", name: "minimal" },
+  ]);
+  const minimalResource = docsRow.resources[1];
+  assert.ok(minimalResource);
+  assert.equal(Object.hasOwn(minimalResource, "description"), false);
+  assert.equal(Object.hasOwn(minimalResource, "mimeType"), false);
+  assert.deepEqual(docsRow.templates, [
+    { uriTemplate: "res://item/{id}", name: "item", description: "Item by id", mimeType: "application/json" },
+    { uriTemplate: "res://raw/{name}", name: "raw" },
+  ]);
+  const minimalTemplate = docsRow.templates[1];
+  assert.ok(minimalTemplate);
+  assert.equal(Object.hasOwn(minimalTemplate, "description"), false);
+  assert.equal(Object.hasOwn(minimalTemplate, "mimeType"), false);
+  assert.equal(Object.hasOwn(docsRow, "resourcesUnsupported"), false);
+  assert.equal(Object.hasOwn(docsRow, "error"), false);
+
+  const plainRow = structuredAll.servers.find((row) => row.server === "plain");
+  assert.ok(plainRow);
+  assert.equal(plainRow.resourcesUnsupported, true);
+  assert.equal(Object.hasOwn(plainRow, "error"), false);
+
+  const brokenRow = structuredAll.servers.find((row) => row.server === "broken");
+  assert.ok(brokenRow);
+  assert.match(brokenRow.error ?? "", /catalog boom/);
+  assert.equal(Object.hasOwn(brokenRow, "resourcesUnsupported"), false);
+
+  // Single-server filtering returns only the requested row and empty stoppedServers.
+  const filtered = await listResources.execute("", { server: "docs" });
+  const parsedFiltered = JSON.parse(filtered.content[0].text) as typeof parsedAll;
+  assert.ok(
+    Value.Check(listResources.outputSchema, filtered.structuredContent),
+    "structuredContent for single-server filter must match outputSchema",
+  );
+  assert.deepEqual(filtered.structuredContent, parsedFiltered);
+  assert.equal(parsedFiltered.servers.length, 1);
+  assert.equal(parsedFiltered.servers[0]?.server, "docs");
+  assert.deepEqual(parsedFiltered.stoppedServers, []);
+
+  // Schema rejects malformed list output.
+  assert.equal(Value.Check(listResources.outputSchema, { servers: [], stoppedServers: [123] }), false);
+});
+
+it("preserves falsy optional fields (empty strings and resourcesUnsupported: false) in mcp_list_resources structuredContent (#341)", async () => {
+  const mockExt = createMockExtension();
+  const server = {
+    name: "docs",
+    state: "ready",
+    client: { getServerCapabilities: () => ({ resources: {} }) },
+  };
+  const deps = {
+    manager: {
+      getAllServers: () => [server],
+      getServer: (name: string) => (name === "docs" ? server : undefined),
+      resolveRequestTimeoutMs: () => 1000,
+    },
+    coordinator: {},
+    bridge: {},
+    resources: {
+      getCatalog: async () => ({
+        resources: [{ uri: "res://empty-meta", name: "empty-meta", description: "", mimeType: "" }],
+        templates: [{ uriTemplate: "res://tpl/{id}", name: "tpl", description: "", mimeType: "" }],
+        resourcesUnsupported: false,
+      }),
+    },
+    getProvenance: () => ({ origins: {}, extensionServers: [], projectConfigPath: "", projectConfigIncluded: false }),
+  } as unknown as ManagementToolDeps;
+
+  registerManagementTools(mockExt.api, deps);
+  const listResources = mockExt.tools.get("mcp_list_resources");
+  assert.ok(listResources?.outputSchema);
+
+  const result = await listResources.execute("", { server: "docs" });
+  const parsed = JSON.parse(result.content[0].text) as {
+    servers: Array<{
+      server: string;
+      resources: Array<Record<string, unknown>>;
+      templates: Array<Record<string, unknown>>;
+      resourcesUnsupported?: boolean;
+    }>;
+    stoppedServers: string[];
+  };
+  assert.ok(Value.Check(listResources.outputSchema, result.structuredContent));
+  assert.deepEqual(result.structuredContent, parsed);
+
+  const structured: typeof parsed = result.structuredContent;
+  const row = structured.servers[0];
+  assert.ok(row);
+  assert.equal(row.resourcesUnsupported, false);
+  const resource = row.resources[0];
+  assert.ok(resource);
+  assert.equal(resource["description"], "");
+  assert.equal(resource["mimeType"], "");
+  const template = row.templates[0];
+  assert.ok(template);
+  assert.equal(template["description"], "");
+  assert.equal(template["mimeType"], "");
 });

@@ -24,6 +24,45 @@ import {
 import type { ToolActivity, ToolBridge } from "./tool-bridge.js";
 import { formatServerToolFilterHint } from "./tool-exposure.js";
 import { MANAGEMENT_TOOL_NAMES } from "./tool-names.js";
+import type { McpJsonValue } from "./tool-result.js";
+
+const MCP_RESOURCE_CONTENT_SCHEMA = Type.Union([
+  Type.Object({ type: Type.Literal("text"), text: Type.String() }),
+  Type.Object({ type: Type.Literal("image"), data: Type.String(), mimeType: Type.String() }),
+]);
+
+const MCP_READ_RESOURCE_OUTPUT_SCHEMA = Type.Object({
+  server: Type.String(),
+  uri: Type.String(),
+  content: Type.Array(MCP_RESOURCE_CONTENT_SCHEMA),
+});
+
+const MCP_RESOURCE_ITEM_SCHEMA = Type.Object({
+  uri: Type.String(),
+  name: Type.String(),
+  description: Type.Optional(Type.String()),
+  mimeType: Type.Optional(Type.String()),
+});
+
+const MCP_RESOURCE_TEMPLATE_ITEM_SCHEMA = Type.Object({
+  uriTemplate: Type.String(),
+  name: Type.String(),
+  description: Type.Optional(Type.String()),
+  mimeType: Type.Optional(Type.String()),
+});
+
+const MCP_LIST_RESOURCES_OUTPUT_SCHEMA = Type.Object({
+  servers: Type.Array(
+    Type.Object({
+      server: Type.String(),
+      resources: Type.Array(MCP_RESOURCE_ITEM_SCHEMA),
+      templates: Type.Array(MCP_RESOURCE_TEMPLATE_ITEM_SCHEMA),
+      resourcesUnsupported: Type.Optional(Type.Boolean()),
+      error: Type.Optional(Type.String()),
+    }),
+  ),
+  stoppedServers: Type.Array(Type.String()),
+});
 
 export interface ManagementToolDeps {
   manager: ServerManager;
@@ -184,10 +223,16 @@ export function registerManagementTools(
     parameters: Type.Object({
       server: Type.Optional(Type.String({ description: "Exact configured MCP server name (default: all connected servers)" })),
     }),
+    outputSchema: MCP_LIST_RESOURCES_OUTPUT_SCHEMA,
     annotations: { readOnlyHint: true },
     async execute(_id, { server }, signal) {
       const rows = await listResourceRows(deps, server, signal);
-      return { content: [{ type: "text", text: JSON.stringify(rows) }], details: {} };
+      const structuredContent = toStructuredResourceListResult(rows);
+      return {
+        content: [{ type: "text", text: JSON.stringify(structuredContent) }],
+        details: {},
+        structuredContent,
+      };
     },
   });
 
@@ -201,10 +246,11 @@ export function registerManagementTools(
       server: Type.String({ description: "Exact configured MCP server name" }),
       uri: Type.String({ description: "Resource URI, or a URI template filled in by the caller" }),
     }),
+    outputSchema: MCP_READ_RESOURCE_OUTPUT_SCHEMA,
     annotations: { readOnlyHint: true },
     async execute(_id, { server, uri }, signal) {
       const content = await readResourceForTool(deps, server, uri, signal);
-      return { content, details: {} };
+      return { content, details: {}, structuredContent: { server, uri, content } };
     },
   });
 }
@@ -216,6 +262,50 @@ interface ResourceToolRow {
   templates: McpResourceTemplateDefinition[];
   resourcesUnsupported?: boolean;
   error?: string;
+}
+
+interface ResourceListResult {
+  servers: ResourceToolRow[];
+  stoppedServers: string[];
+}
+
+function toStructuredResourceItem(resource: McpResourceDefinition): { [key: string]: McpJsonValue } {
+  return {
+    uri: resource.uri,
+    name: resource.name,
+    ...(resource.description !== undefined ? { description: resource.description } : {}),
+    ...(resource.mimeType !== undefined ? { mimeType: resource.mimeType } : {}),
+  };
+}
+
+function toStructuredResourceTemplateItem(
+  template: McpResourceTemplateDefinition,
+): { [key: string]: McpJsonValue } {
+  return {
+    uriTemplate: template.uriTemplate,
+    name: template.name,
+    ...(template.description !== undefined ? { description: template.description } : {}),
+    ...(template.mimeType !== undefined ? { mimeType: template.mimeType } : {}),
+  };
+}
+
+function toStructuredResourceRow(row: ResourceToolRow): { [key: string]: McpJsonValue } {
+  return {
+    server: row.server,
+    resources: row.resources.map(toStructuredResourceItem),
+    templates: row.templates.map(toStructuredResourceTemplateItem),
+    ...(row.resourcesUnsupported !== undefined
+      ? { resourcesUnsupported: row.resourcesUnsupported }
+      : {}),
+    ...(row.error !== undefined ? { error: row.error } : {}),
+  };
+}
+
+function toStructuredResourceListResult(result: ResourceListResult): { [key: string]: McpJsonValue } {
+  return {
+    servers: result.servers.map(toStructuredResourceRow),
+    stoppedServers: [...result.stoppedServers],
+  };
 }
 
 /**
