@@ -9,6 +9,7 @@ import { CallToolResultSchema, type Progress } from "@modelcontextprotocol/sdk/t
 import type { ToolDefinition, ToolNamespace } from "@earendil-works/pi-coding-agent";
 import { isCancellationError, isOAuthUnauthorizedError, isSdkTimeoutError } from "./connect-policy.js";
 import { McpError } from "./errors.js";
+import type { SessionExpiredHandler } from "./http-session.js";
 import { convertJsonSchemaToTypebox } from "./schema-convert.js";
 import { redactSecrets } from "./secret-redaction.js";
 import { sanitizeTerminalText } from "./terminal-text.js";
@@ -50,6 +51,7 @@ export interface ExecuteMcpToolCallOptions {
   onUpdate?: ToolUpdateCallback | undefined;
   supportsErrorResult?: boolean | undefined;
   assertCallable?: (() => void) | undefined;
+  onSessionExpired?: SessionExpiredHandler | undefined;
 }
 
 /** Input for constructing a Pi `ToolDefinition` backed by an MCP server tool. */
@@ -58,11 +60,14 @@ export interface CreatePiToolDefinitionOptions {
   serverName: string;
   tool: McpToolDefinition;
   client: Client;
+  /** Optional dynamic client lookup so retained tool closures always use the live session (#348). */
+  getClient?: (() => Client) | undefined;
   exposure: McpExposure;
   namespace: ToolNamespace;
   getTimeoutMs: () => number;
   assertCallable?: (() => void) | undefined;
   onAuthError?: ToolAuthErrorHandler | undefined;
+  onSessionExpired?: SessionExpiredHandler | undefined;
 }
 
 /** Character budget for one progress line; Pi renders the latest line while the tool runs. */
@@ -182,14 +187,9 @@ export async function rethrowToolCallError(
   );
 }
 
-/**
- * Run one `tools/call`: guard against disconnected/withdrawn/hidden tools, dispatch through
- * the SDK client, and convert the MCP response into Pi's tool outcome (preserving structured
- * `isError` envelopes on Pi 1.3.0+ and throwing `McpError("tool")` on older runtimes).
- */
-export async function executeMcpToolCall(
+async function callToolWithSessionRecovery(
   options: ExecuteMcpToolCallOptions,
-): Promise<ToolCallOutcome> {
+): Promise<ToolCallResponse> {
   const {
     serverName,
     toolName,
@@ -200,6 +200,42 @@ export async function executeMcpToolCall(
     onUpdate,
     supportsErrorResult,
     assertCallable,
+    onSessionExpired,
+  } = options;
+  const callOptions: ToolCallOptions = { signal, onUpdate, supportsErrorResult };
+  try {
+    return await callToolWithClient(client, toolName, params, timeoutMs, callOptions);
+  } catch (err) {
+    if (isCancellationError(err, signal) || !onSessionExpired) {
+      throw err;
+    }
+    const recoveredClient = await onSessionExpired(serverName, client, err, { signal, timeoutMs });
+    if (!recoveredClient) {
+      throw err;
+    }
+    if (signal?.aborted) {
+      throw new McpError("Tool execution cancelled", serverName, "protocol");
+    }
+    // WHY: Re-initialization ran refreshTools(); verify the target tool still exists on the
+    // new session before replaying once on the fresh client (using its outputSchema cache).
+    assertCallable?.();
+    return await callToolWithClient(recoveredClient, toolName, params, timeoutMs, callOptions);
+  }
+}
+
+/**
+ * Run one `tools/call`: guard against disconnected/withdrawn/hidden tools, dispatch through
+ * the SDK client, and convert the MCP response into Pi's tool outcome (preserving structured
+ * `isError` envelopes on Pi 1.3.0+ and throwing `McpError("tool")` on older runtimes).
+ */
+export async function executeMcpToolCall(
+  options: ExecuteMcpToolCallOptions,
+): Promise<ToolCallOutcome> {
+  const {
+    serverName,
+    signal,
+    supportsErrorResult,
+    assertCallable,
   } = options;
   assertCallable?.();
   if (signal?.aborted) {
@@ -208,11 +244,7 @@ export async function executeMcpToolCall(
 
   let result: ToolCallResponse;
   try {
-    result = await callToolWithClient(client, toolName, params, timeoutMs, {
-      signal,
-      onUpdate,
-      supportsErrorResult,
-    });
+    result = await callToolWithSessionRecovery(options);
   } catch (err) {
     // WHY: an abort mid-call is rejected by the SDK with its RequestTimeout error, so the
     // cancellation has to be recognised here — otherwise a caller cancellation is reported
@@ -232,8 +264,8 @@ export function createPiToolDefinition(options: CreatePiToolDefinitionOptions): 
   const description = buildToolDescription(tool, annotations);
   const toolAnnotations = buildToolAnnotations(annotations);
   // WHY: `execute` runs with `this` bound to the registered-tool literal rather than the
-  // caller, and timeout settings (`updateSettings`), callability guards, and auth handlers
-  // (`setAuthErrorCallback`) can change after registration, so read them via `options` at call time.
+  // caller, and timeout settings (`updateSettings`), live session clients, callability guards,
+  // and auth/session handlers can change after registration, so read them via `options` at call time.
   return {
     name: piName,
     label: annotations?.title ?? tool.name,
@@ -256,13 +288,14 @@ export function createPiToolDefinition(options: CreatePiToolDefinitionOptions): 
         return await executeMcpToolCall({
           serverName,
           toolName: tool.name,
-          client,
+          client: options.getClient?.() ?? client,
           params,
           timeoutMs: options.getTimeoutMs(),
           signal,
           onUpdate,
           supportsErrorResult: supportsToolErrorResult(ctx),
           assertCallable: options.assertCallable,
+          onSessionExpired: options.onSessionExpired,
         });
       } catch (err) {
         return await rethrowToolCallError(serverName, err, options.onAuthError);
