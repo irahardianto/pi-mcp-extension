@@ -526,6 +526,7 @@ export class SessionLifecycle {
     await this.reconcileQueue;
     try {
       if (this.isEpochCurrent(epoch)) {
+        this.deps.bridge.exposureRestore.begin(ctx);
         await this.runSessionStart(ctx, epoch);
       }
     } finally {
@@ -540,6 +541,7 @@ export class SessionLifecycle {
         while (this.hasPendingEpochChanges(epoch)) {
           await this.enqueueServerReconcile(ctx);
         }
+        if (this.isEpochCurrent(epoch)) this.deps.bridge.exposureRestore.finish();
       }
     }
   }

@@ -13,6 +13,7 @@
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { ExtensionAPI, ToolDefinition, ToolNamespace } from "@earendil-works/pi-coding-agent";
 import type { Settings } from "./config.js";
+import { ToolExposureRestore } from "./tool-exposure-restore.js";
 import { McpError } from "./errors.js";
 import type { SessionExpiredHandler } from "./http-session.js";
 import {
@@ -77,6 +78,7 @@ export type PiExtensionAPI = Pick<
   ExtensionAPI,
   "registerTool" | "getActiveTools" | "setActiveTools"
 > & {
+  appendEntry?: ExtensionAPI["appendEntry"];
   getAllTools?: (() => readonly RegisteredToolSummary[]) | undefined;
 };
 
@@ -208,6 +210,7 @@ export class ToolBridge {
   private readonly sessionOwnedToolNames = new Set<string>();
   /** Live registration inputs by Pi tool name so displaced cross-server incumbents can be rebound (#331). */
   private readonly liveToolBindings = new Map<string, Omit<RegisterToolParams, "piName">>();
+  readonly exposureRestore: ToolExposureRestore;
   /** Unhashed `<prefix>_<server>_<tool>` ownership kept across transient withdrawals/stops (#331). */
   private readonly baseNameOwners = new Map<string, string>();
   /** Unhashed Pi base names -> servers advertising tools targeting that base name (#331). */
@@ -223,6 +226,7 @@ export class ToolBridge {
   private onDiscoveryWarning?: ((message: string) => void) | undefined;
 
   constructor(settings: Settings, pi: PiExtensionAPI, autoEnableCodemode = true) {
+    this.exposureRestore = new ToolExposureRestore(pi, this.liveToolBindings);
     this.settings = settings;
     this.pi = pi;
     this.autoEnableCodemode = autoEnableCodemode !== false;
@@ -746,6 +750,7 @@ export class ToolBridge {
       : batch.directToolNames;
     const mergedPiExposures = new Map([...batch.piExposures, ...displacement.piExposures]);
     const desiredActive = mergePendingRestoredTools({
+      onRestored: (name) => this.exposureRestore.restored(name),
       desiredActive: new Set([...baseDesiredActive, ...displacement.desiredActive]),
       piExposures: mergedPiExposures,
       activeBefore,
@@ -780,6 +785,7 @@ export class ToolBridge {
       activeBefore,
     );
     this._reconcileActiveTools(ownedPreviousNames, desiredActive, activeBefore, discoveryToActivate);
+    this.exposureRestore.flush();
   }
 
   private _assessServerExposures(
