@@ -192,11 +192,14 @@ export default async function (
   pi.on("session_before_tree", () => {
     bridge.snapshotPreTreeActiveTools();
   });
-  pi.on("session_tree", () => {
+  pi.on("session_tree", (_event, ctx) => {
+    bridge.exposureRestore.readBranch(ctx);
     restoreSessionTreeTools(manager, bridge);
   });
   pi.on("input", normalizeActiveTools);
   pi.on("before_agent_start", (event) => {
+    // WHY: a resume without a turn must not overwrite the previous transcript's loadout.
+    bridge.exposureRestore.save();
     bridge.clearPreTreeSnapshot();
     bridge.orderActiveTools();
     // WHY: read `pi.getActiveTools()` rather than `event.systemPromptOptions?.selectedTools` — an
@@ -204,11 +207,15 @@ export default async function (
     // folds back into `systemPromptOptions.selectedTools` after all handlers finish.
     syncMcpServersPromptSection(event?.systemPromptOptions?.sections, manager, bridge, pi);
   });
-  pi.on("tool_execution_end", normalizeActiveTools);
+  pi.on("tool_execution_end", () => {
+    bridge.exposureRestore.save();
+    normalizeActiveTools();
+  });
   pi.on("before_provider_request", (event) => bridge.orderPayloadTools(event.payload));
 
   pi.on("session_shutdown", async (event, ctx: ExtensionContext) => {
     const isReload = event?.reason === "reload";
+    if (isReload) bridge.exposureRestore.save();
     bridge.clearPreTreeSnapshot();
     bridge.setReloadShutdown(isReload);
     try {
