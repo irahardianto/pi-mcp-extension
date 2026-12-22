@@ -20,6 +20,7 @@ import ts from "typescript";
 const srcDir = join(import.meta.dirname, "..", "src");
 
 const PURE_MODULES = [
+  "builtin-mcp.ts",
   "auth-lock-policy.ts",
   "callback-url.ts",
   "config-compat.ts",
@@ -45,6 +46,7 @@ const PURE_MODULES = [
 ] as const;
 
 const RUNTIME_MODULES = [
+  "builtin-mcp-setup.ts",
   "auth-challenge.ts",
   "auth-lock.ts",
   "authorize-browser.ts",
