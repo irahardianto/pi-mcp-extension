@@ -33,7 +33,7 @@ flowchart TD
     subgraph Pi["Pi Coding Agent (TUI / RPC, ExtensionAPI)"]
         Entry["index.ts (extension entry)"]
         Life["session-lifecycle (bootstrap, reload, mcp_servers_change)"]
-        Cmds["register-commands (/mcp, :start, :stop, :auth, :resources)"]
+        Cmds["register-commands (/mcp, :start, :stop, :auth, :resources, :builtin)"]
         Tools["register-tools (mcp_* agent tools)"]
         Config["config (Zod + JSONC)"]
         Coord["connection-coordinator (in-flight connects, authQueue, teardown)"]
@@ -79,7 +79,7 @@ flowchart TD
 
 ## Test Suite Overview
 
-- **Config & Pi 1.x / 1.3.0 compatibility** (`tests/config.test.ts`, `tests/jsonc-bom.test.ts`, `tests/pi-1x-compat.test.ts`, `tests/mcp-servers-change-lifecycle.test.ts`, `tests/no-mcp-flag.test.ts`) — Zod schema, JSONC comments & leading UTF-8 BOM, `$PI_CODING_AGENT_DIR`, global/project merge, project trust boundary, `enabled: false`, `autoEnableCodemode`, `exposure` / `toolExposure`, partial project overrides, `stdio` `cwd`, `oauth.clientName`, schema aliases, `--no-mcp` CLI flag handling, and `pi.getMcpServers()` / `mcp_servers_change`.
+- **Config & Pi 1.x / 1.3.0 compatibility** (`tests/config.test.ts`, `tests/jsonc-bom.test.ts`, `tests/pi-1x-compat.test.ts`, `tests/mcp-servers-change-lifecycle.test.ts`, `tests/no-mcp-flag.test.ts`, `tests/builtin-mcp.test.ts`) — Zod schema, JSONC comments & leading UTF-8 BOM, `$PI_CODING_AGENT_DIR`, global/project merge, project trust boundary, `enabled: false`, `autoEnableCodemode`, `exposure` / `toolExposure`, partial project overrides, `stdio` `cwd`, `oauth.clientName`, schema aliases, `--no-mcp` CLI flag handling, and `pi.getMcpServers()` / `mcp_servers_change`.
 - **Server lifecycle & coordination** (`tests/server-manager.test.ts`, `tests/mcp-client.test.ts`, `tests/connect-policy.test.ts`, `tests/stdio-process.test.ts`, `tests/transport-factory.test.ts`, `tests/transport-order.test.ts`, `tests/connection-coordinator.test.ts`, `tests/connection-coordination.test.ts`) — Connect, retry/backoff, connect-failure classification, unexpected close recovery, read-batch FIFO ordering, process-tree `SIGTERM`/`SIGKILL` + `SIGINT` exit guard, health checks, concurrent connect/reset coordination, and cancellation.
 - **HTTP sessions** (`tests/http-session.test.ts`) — Stateful 404 recovery with single-flight re-initialization, one request replay with post-recovery tool/capability verification and fresh `outputSchema` validation, retained tool closures, resource catalog/read requests, abort & request-timeout wait bounds, stop/shutdown non-resurrection, OAuth/recovery-failure reporting, stateless/non-404/GET-probe controls, skipped `DELETE` on 404 recovery, and 1-second-bounded session `DELETE` (`200`/`404`/`405`/hung) on shutdown.
 - **OAuth 2.1 & auth locks** (`tests/oauth-fixes.test.ts`, `tests/oauth-policy.test.ts`, `tests/authorize-flow.test.ts`, `tests/authorize-browser.test.ts`, `tests/auth-lock.test.ts`, `tests/auth-commands.test.ts`, `tests/auth-arguments.test.ts`, `tests/fake-oauth-server.test.ts`) — Challenge discovery, PKCE, DCR, origin & issuer binding, startup prompts, headless/SSH redirect paste-back, URL validation, cross-process lock heartbeat, stale-lock reclaim, and lock contention reporting.
