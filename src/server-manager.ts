@@ -37,6 +37,14 @@ import {
 } from "./stdio-process.js";
 import { createTransport } from "./transport-factory.js";
 import {
+  HttpSessionTracker,
+  isStreamableHttpSessionExpiredError,
+  planClientErrorRecovery,
+  prepareHttpShutdownCloses,
+  terminateFailedConnectSession,
+  type SessionExpiredRecoveryOptions,
+} from "./http-session.js";
+import {
   classifyClientError,
   classifyConnectFailure,
   formatClientErrorMessage,
@@ -140,10 +148,23 @@ interface ConnectFailureContext {
   err: unknown;
 }
 
+interface ShutdownOptions {
+  /** Skip HTTP DELETE when tearing down a session the server already rejected with 404. */
+  skipSessionDelete?: boolean | undefined;
+  /**
+   * Leave the expired HTTP client open until session recovery finishes (or an external
+   * shutdown closes it), so concurrent requests on the same expired session receive their
+   * genuine HTTP 404 and join the shared recovery instead of being aborted with
+   * "Connection closed".
+   */
+  deferClientClose?: boolean | undefined;
+}
+
 // ─── ServerManager ────────────────────────────────────────────────────────────
 
 export class ServerManager {
   private readonly servers = new Map<string, ManagedServer>();
+  private readonly httpSessions = new HttpSessionTracker();
   private settings: Settings;
   private onToolRefresh: ToolRefreshCallback | null = null;
   private onResourceListChanged: ((name: string) => void) | null = null;
@@ -389,6 +410,39 @@ export class ServerManager {
     await Promise.allSettled(
       Array.from(this.servers.values()).map((s) => this._shutdown(s)),
     );
+  }
+
+  /**
+   * Recover a stateful Streamable HTTP server whose session expired (HTTP 404) while a
+   * `tools/call` or `resources/*` request was in flight, coalescing concurrent 404s on the
+   * same stale client into one reconnect and returning the fresh `ready` `Client`.
+   *
+   * Returns `undefined` when the error is not a stateful HTTP 404 or the server is no longer
+   * running `staleClient` (e.g. explicitly stopped via `/mcp:stop` or `session_shutdown`),
+   * so callers rethrow the original error without resurrecting a stopped server.
+   */
+  async recoverExpiredSession(
+    name: string,
+    staleClient: Client,
+    error: unknown,
+    options?: SessionExpiredRecoveryOptions,
+  ): Promise<Client | undefined> {
+    if (options?.signal?.aborted) {
+      throw new AuthCancelledError(name);
+    }
+    const server = this.servers.get(name);
+    if (!server) return undefined;
+    return this.httpSessions.recover({
+      server,
+      staleClient,
+      error,
+      options,
+      resolveTimeoutMs: () => this.resolveRequestTimeoutMs(server),
+      shutdownForRecovery: () =>
+        this._shutdown(server, { skipSessionDelete: true, deferClientClose: true }),
+      startServer: (cwd) => this.startServer(server.name, cwd),
+      onRecoveryFailure: (err) => this._reportBackgroundRecoveryFailure(server, err),
+    });
   }
 
   /** Add or replace a stopped server entry in the manager. */
@@ -664,8 +718,10 @@ export class ServerManager {
       // The ping error is intentionally not kept on lastError because _recover() →
       // _shutdown() synchronously resets lastError during teardown before any reader
       // observes it; if reconnection fails, _recover() records the failure there.
-      onPingFailure: () => {
-        void this._recover(server, server.cwd ?? cwd);
+      onPingFailure: (err) => {
+        void this._recover(server, server.cwd ?? cwd, {
+          skipSessionDelete: isStreamableHttpSessionExpiredError(err, server.transport),
+        });
       },
     });
   }
@@ -683,6 +739,7 @@ export class ServerManager {
     client: Client,
     signal: AbortSignal,
     cwd: string,
+    shutdownOptions?: ShutdownOptions,
   ): void {
     const errorGeneration = server.generation ?? 0;
     setImmediate(() => {
@@ -694,7 +751,7 @@ export class ServerManager {
       ) {
         return;
       }
-      void this._recover(server, server.cwd ?? cwd);
+      void this._recover(server, server.cwd ?? cwd, shutdownOptions);
     });
   }
 
@@ -713,15 +770,29 @@ export class ServerManager {
       this._reportIgnoredClientError(server, client, signal, action, err);
       return;
     }
-    // WHY: deferred recovery — see the note on _scheduleErrorRecovery.
+    const plan = planClientErrorRecovery({
+      serverName: server.name,
+      actionEvent: action.event,
+      actionReason: action.reason,
+      formattedError: formatClientErrorMessage(err),
+      err,
+      transport: server.transport,
+    });
+    // WHY: deferred recovery — see the note on _scheduleErrorRecovery. For a stateful HTTP 404,
+    // an in-flight tool/resource caller will usually claim single-flight recovery on the next
+    // microtask and bump server.generation (cancelling this fallback); if the 404 came from a
+    // notification or ping, the deferred _recover() still restores the session without sending
+    // a redundant HTTP DELETE for the already-expired session.
     reportDiagnostic({
-      level: "warn",
-      event: action.event,
+      level: plan.level,
+      event: plan.event,
       server: server.name,
-      message: `Server ${server.name} ${action.reason}: ${formatClientErrorMessage(err)}`,
+      message: plan.message,
       fields: { transport: action.transport },
     });
-    this._scheduleErrorRecovery(server, client, signal, cwd);
+    this._scheduleErrorRecovery(server, client, signal, cwd, {
+      skipSessionDelete: plan.skipSessionDelete,
+    });
   }
 
   /**
@@ -809,17 +880,24 @@ export class ServerManager {
   }
 
   private async _cleanupFailedConnect(
-    context: Pick<ConnectFailureContext, "server" | "client" | "transport" | "discoveredTools">,
+    context: Pick<ConnectFailureContext, "server" | "client" | "transport" | "discoveredTools" | "err">,
   ): Promise<void> {
-    const { server, client, transport, discoveredTools } = context;
+    const { server, client, transport, discoveredTools, err } = context;
     if (discoveredTools && server.client === client) {
       // WHY: Pass 0 of multi-pass initial discovery already registered and activated tools on
       // ToolBridge; if a coalesced follow-up pass fails (or schedules a retry), deactivate them
       // immediately so they never remain active against the closed client (#345).
       this.onServerStopped?.(server.name);
     }
+    const ownedTransport = server.transport === transport ? transport : undefined;
+    if (ownedTransport) {
+      // WHY: Claim the transport synchronously before awaiting DELETE so a racing _shutdown()
+      // cannot send a duplicate HTTP DELETE for the same session.
+      server.transport = undefined;
+    }
     const pid = resolveTransportPid(server.childPid, transport);
     server.childPid = null;
+    await terminateFailedConnectSession(ownedTransport, err);
     await Promise.allSettled([
       client.close(),
       terminateStdioTree(pid, transport),
@@ -882,6 +960,7 @@ export class ServerManager {
     server.transport = transport;
 
     const client = this._createClient(server, cwd, signal);
+    this.httpSessions.trackClient(client, transport);
     server.client = client;
     // WHY: stdio JSON-RPC parse errors (non-JSON text written to the child's stdout) surface
     // through client.onerror, which is only wired after the handshake. Attach a recorder now
@@ -1035,45 +1114,71 @@ export class ServerManager {
     return this._connect(server, server.cwd ?? cwd, signal, corruptStateRecovered);
   }
 
+  private _reportBackgroundRecoveryFailure(server: ManagedServer, err: unknown): void {
+    if (err instanceof AuthCancelledError) return;
+    const error = err instanceof Error ? err : new Error(String(err));
+    server.lastError = error;
+    const { kind, message } = describeError(err);
+    reportDiagnostic({
+      level: "error",
+      event: "server.recovery_failed",
+      server: server.name,
+      message: `Background recovery failed for ${server.name}: ${message}`,
+      fields: { kind },
+    });
+    this.onRecoveryFailed?.(server.name, error);
+  }
+
   /** Tear down a server that died or stopped responding, then reconnect. */
-  private async _recover(server: ManagedServer, cwd: string): Promise<void> {
+  private async _recover(
+    server: ManagedServer,
+    cwd: string,
+    shutdownOptions?: ShutdownOptions,
+  ): Promise<void> {
     const recoveryGeneration = (server.generation ?? 0) + 1;
-    await this._shutdown(server);
+    await this._shutdown(server, shutdownOptions);
     if (server.generation === recoveryGeneration) {
       // An external stop during cleanup increments the generation again.
       queueMicrotask(() => {
         if (server.generation !== recoveryGeneration) return;
         void this.startServer(server.name, cwd).catch((err) => {
-          if (err instanceof AuthCancelledError) return;
-          const error = err instanceof Error ? err : new Error(String(err));
-          server.lastError = error;
-          const { kind, message } = describeError(err);
-          reportDiagnostic({
-            level: "error",
-            event: "server.recovery_failed",
-            server: server.name,
-            message: `Background recovery failed for ${server.name}: ${message}`,
-            fields: { kind },
-          });
-          this.onRecoveryFailed?.(server.name, error);
+          this._reportBackgroundRecoveryFailure(server, err);
         });
       });
     }
   }
 
-  private async _shutdown(server: ManagedServer): Promise<void> {
+  private async _teardownShutdownHandles(
+    client: Client | null,
+    transport: Transport | undefined,
+    pid: number | null,
+    deferredStaleClient: Client | undefined,
+    options?: ShutdownOptions,
+  ): Promise<void> {
+    const httpCloses = await prepareHttpShutdownCloses({
+      client,
+      deferredStaleClient,
+      transport,
+      skipSessionDelete: options?.skipSessionDelete,
+      deferClientClose: options?.deferClientClose,
+    });
+    await Promise.allSettled([
+      ...httpCloses,
+      terminateStdioTree(pid, transport),
+    ]);
+    await ensurePidTerminated(pid);
+  }
+
+  private async _shutdown(server: ManagedServer, options?: ShutdownOptions): Promise<void> {
     server.controller?.abort();
     server.controller = undefined;
     server.attempt = undefined;
     server.generation = (server.generation ?? 0) + 1;
 
-    // Cancel pending retry
     if (server.retryTimer) {
       clearTimeout(server.retryTimer);
       server.retryTimer = null;
     }
-
-    // Stop health check
     if (server.healthCheckTimer) {
       clearInterval(server.healthCheckTimer);
       server.healthCheckTimer = null;
@@ -1084,6 +1189,9 @@ export class ServerManager {
     server.pendingToolRefresh = false;
     this.onServerStopped?.(server.name);
     const client = server.client;
+    const deferredStaleClient = options?.deferClientClose
+      ? undefined
+      : this.httpSessions.getDeferredStaleClient(server);
     // WHY: shared with _cleanupFailedConnect so a PID only visible through the transport
     // (childPid already cleared, `_process` gone after close) is still terminated.
     const pid = resolveTransportPid(server.childPid, server.transport);
@@ -1092,11 +1200,7 @@ export class ServerManager {
     server.transport = undefined;
     server.childPid = null;
 
-    await Promise.allSettled([
-      client?.close(),
-      terminateStdioTree(pid, transport),
-    ]);
-    await ensurePidTerminated(pid);
+    await this._teardownShutdownHandles(client, transport, pid, deferredStaleClient, options);
   }
 }
 
