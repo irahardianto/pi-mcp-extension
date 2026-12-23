@@ -203,6 +203,7 @@ export default async function (
   });
   pi.on("input", normalizeActiveTools);
   pi.on("before_agent_start", (event) => {
+    bridge.exposureRestore.flush(true);
     // WHY: a resume without a turn must not overwrite the previous transcript's loadout.
     bridge.exposureRestore.save();
     bridge.clearPreTreeSnapshot();
