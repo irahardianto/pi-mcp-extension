@@ -20,7 +20,7 @@ function runner(branch: Entry[], pending: Set<string>) {
     activeTools: ["read"],
     tools: ["tool_search", "codemode"].map((name) => ({
       name, description: name, reachesTools: true,
-      execute: async () => ({ content: [{ type: "text", text: "ok" }] }),
+      execute: async () => ({ content: [{ type: "text", text: "ok" }], details: undefined }),
     })),
   });
   mock.api.appendEntry = (customType, data) => branch.push({ type: "custom", customType, data });
@@ -50,7 +50,7 @@ it("does not carry a stale snapshot or a queued removal across branches (#343)",
   restore.finish();
   restore.save();
   restore.save();
-  assert.equal(branch.length, 1);
+  assert.equal(branch.length, 2);
   bindings.set("echo", { exposure: "deferred" });
   mock.activeTools = ["read", "echo"];
   restore.begin(ctx);
@@ -68,7 +68,7 @@ it("does not carry a stale snapshot or a queued removal across branches (#343)",
   restore.flush();
   assert.deepEqual(mock.activeTools, ["read"]);
   restore.save();
-  assert.deepEqual(branch.at(-1)?.data, []);
+  assert.deepEqual(branch.filter((entry) => entry.customType === "pi-mcp:direct-tools").at(-1)?.data, []);
   for (const entries of [branch, []]) {
     Object.assign(ctx.sessionManager, { getBranch: () => entries });
     mock.activeTools = ["read", "echo"];
@@ -128,3 +128,95 @@ for (const [reason, exposure] of [["reload", "deferred"], ["resume", "codemode"]
     }
   });
 }
+
+it("preserves pending search-loaded tools when a lazy server reconnects after an eager narrowing (#343)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-mcp-narrow-lazy-"));
+  const branch: Entry[] = [];
+  const ctx = { ...createMockContext({ cwd: dir }), sessionManager: { getBranch: () => [...branch] } };
+  const options = { bootstrapCwd: dir, globalConfigPath: join(dir, "absent.json") };
+  const server = {
+    command: "node",
+    args: ["--import", import.meta.resolve("tsx/esm"), fileURLToPath(new URL("./mock-server.ts", import.meta.url))],
+    lifecycle: "eager",
+    exposure: "deferred",
+    toolExposure: { echo: "direct" },
+  };
+  const config = async (resume: boolean) => {
+    await writeFile(join(dir, ".pi", "mcp.json"), JSON.stringify({
+      settings: { maxRetries: 0 },
+      mcpServers: {
+        alpha: resume ? { ...server, toolExposure: {} } : server,
+        beta: resume ? { ...server, lifecycle: "lazy", toolExposure: {} } : server,
+      },
+    }));
+  };
+  let mock = runner(branch, new Set());
+  try {
+    await mkdir(join(dir, ".pi"));
+    await config(false);
+    await extension(mock.api, options);
+    await mock.events.get("session_start")({ reason: "new" }, ctx);
+    mock.activeTools = [...mock.activeTools, "mcp_beta_add", "peer_later"];
+    await mock.events.get("before_agent_start")({}, ctx);
+    const pending = new Set(["mcp_alpha_echo", "mcp_beta_echo", "mcp_beta_add", "peer_later"]);
+    await mock.events.get("session_shutdown")({ reason: "reload" }, ctx);
+
+    await config(true);
+    mock = runner(branch, pending);
+    await extension(mock.api, options);
+    await mock.events.get("session_start")({ reason: "reload" }, ctx);
+    assert.ok(mock.activeTools.includes("mcp_alpha_echo"));
+    await mock.events.get("session_shutdown")({ reason: "reload" }, ctx);
+    for (const name of mock.activeTools) pending.add(name);
+    mock = runner(branch, pending);
+    await extension(mock.api, options);
+    await mock.events.get("session_start")({ reason: "reload" }, ctx);
+    assert.ok(mock.activeTools.includes("mcp_alpha_echo"));
+    mock.api.registerTool({
+      name: "peer_later", label: "peer", description: "peer", exposure: "deferred",
+      parameters: { type: "object", properties: {} },
+      execute: async () => ({ content: [{ type: "text", text: "ok" }], details: undefined }),
+    });
+    assert.ok(mock.activeTools.includes("peer_later"));
+    await mock.tools.get("mcp_connect").execute("", { name: "beta" }, undefined, undefined, ctx);
+    assert.ok(!mock.activeTools.includes("mcp_alpha_echo"));
+    assert.ok(!mock.activeTools.includes("mcp_beta_echo"));
+    assert.ok(mock.activeTools.includes("mcp_beta_add"));
+  } finally {
+    await mock.events.get("session_shutdown")?.({ reason: "quit" }, ctx);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("flushes narrowed tools before a turn when a previously active tool never reconnects (#343)", () => {
+  const branch: Entry[] = [
+    { type: "custom", customType: "pi-mcp:direct-tools", data: ["echo"] },
+    { type: "custom", customType: "pi-mcp:active-tools", data: ["read", "echo", "late"] },
+  ];
+  const mock = runner(branch, new Set());
+  const ctx = createMockContext();
+  Object.assign(ctx.sessionManager, { getBranch: () => branch });
+  const restore = new ToolExposureRestore(mock.api, new Map([["echo", { exposure: "deferred" as const }]]));
+  mock.activeTools = ["read", "echo"];
+  restore.begin(ctx);
+  restore.restored("echo");
+  restore.finish();
+  assert.deepEqual(mock.activeTools, ["read", "echo"]);
+  restore.flush(true);
+  assert.deepEqual(mock.activeTools, ["read"]);
+});
+
+it("defers a legacy direct-only snapshot until the next turn (#343)", () => {
+  const branch: Entry[] = [{ type: "custom", customType: "pi-mcp:direct-tools", data: ["echo"] }];
+  const mock = runner(branch, new Set(["late"]));
+  const ctx = createMockContext();
+  Object.assign(ctx.sessionManager, { getBranch: () => branch });
+  const restore = new ToolExposureRestore(mock.api, new Map([["echo", { exposure: "deferred" as const }]]));
+  mock.activeTools = ["read", "echo"];
+  restore.begin(ctx);
+  restore.restored("echo");
+  restore.finish();
+  assert.deepEqual(mock.activeTools, ["read", "echo"]);
+  restore.flush(true);
+  assert.deepEqual(mock.activeTools, ["read"]);
+});
