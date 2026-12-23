@@ -1936,8 +1936,34 @@ it("exposes TypeBox outputSchema and JSON-clean structuredContent on mcp_list_re
   assert.equal(parsedFiltered.servers[0]?.server, "docs");
   assert.deepEqual(parsedFiltered.stoppedServers, []);
 
+  // Mutating structuredContent must not corrupt the cached ResourceBridge catalog.
+  const structuredFiltered: typeof parsedAll = filtered.structuredContent;
+  const mutableResource = structuredFiltered.servers[0]?.resources[0];
+  assert.ok(mutableResource);
+  mutableResource["name"] = "mutated";
+  const reloaded = await listResources.execute("", { server: "docs" });
+  assert.ok(Value.Check(listResources.outputSchema, reloaded.structuredContent));
+  const reloadedStructured = reloaded.structuredContent as typeof parsedAll;
+  assert.equal(reloadedStructured.servers[0]?.resources[0]?.["name"], "guide");
+
   // Schema rejects malformed list output.
   assert.equal(Value.Check(listResources.outputSchema, { servers: [], stoppedServers: [123] }), false);
+
+  // Existing error and cancellation behavior is preserved.
+  const aborted = new AbortController();
+  aborted.abort();
+  await assert.rejects(
+    listResources.execute("", {}, aborted.signal),
+    (err: unknown) => err instanceof AuthCancelledError,
+  );
+  await assert.rejects(
+    listResources.execute("", { server: "missing" }),
+    /Unknown MCP server name/,
+  );
+  await assert.rejects(
+    listResources.execute("", { server: "stopped" }),
+    /is not connected/,
+  );
 });
 
 it("preserves falsy optional fields (empty strings and resourcesUnsupported: false) in mcp_list_resources structuredContent (#341)", async () => {
