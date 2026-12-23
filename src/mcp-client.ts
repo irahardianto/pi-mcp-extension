@@ -417,7 +417,7 @@ export interface HealthCheckOptions {
   timeoutMs: number;
   signal: AbortSignal;
   /** Called after a failed, non-cancelled ping on a still-ready server. */
-  onPingFailure: () => void;
+  onPingFailure: (err?: unknown) => void;
 }
 
 /**
@@ -454,13 +454,13 @@ export function startHealthCheck(
         },
         deps,
       );
-    } catch {
+    } catch (err) {
       // WHY: Ping failure triggers background recovery if the server is still ready.
       // The ping error is intentionally not kept on the server's lastError because
       // recovery tears the server down synchronously, which resets lastError before any
       // reader observes it; if reconnection fails, recovery records that failure instead.
       if (options.isReady() && !options.signal.aborted) {
-        options.onPingFailure();
+        options.onPingFailure(err);
       }
     } finally {
       pingInFlight = false;
