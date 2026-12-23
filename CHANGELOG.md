@@ -7,6 +7,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Fixed
+- Stop declaring previously direct MCP tools after narrowing them to `deferred` or `codemode` on reload or session resume, without dropping tools loaded through `tool_search` on other servers (#343).
 - Added TypeBox `outputSchema` and `structuredContent` to `mcp_list_resources` and `mcp_read_resource` (omitting `undefined` optional properties on resource-list entries to stay valid JSON) so `codemode` scripts receive structured catalog objects and image content blocks instead of dropped images or raw JSON strings (#341).
 
 ## [1.16.21] - 2026-12-23

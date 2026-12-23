@@ -79,6 +79,7 @@ const RUNTIME_MODULES = [
   "tool-content.ts",
   "tool-discovery.ts",
   "tool-execution.ts",
+  "tool-exposure-restore.ts",
   "transport-factory.ts",
   "transport-order.ts",
 ] as const;
