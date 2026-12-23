@@ -58,6 +58,7 @@ const RUNTIME_MODULES = [
   "config.ts",
   "connection-coordinator.ts",
   "debug-log.ts",
+  "http-session.ts",
   "index.ts",
   "mcp-client.ts",
   "oauth-provider.ts",

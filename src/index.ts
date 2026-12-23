@@ -22,6 +22,7 @@ import { registerCommands } from "./register-commands.js";
 import { hasNoMcpFlag } from "./commands.js";
 import { registerManagementTools } from "./register-tools.js";
 import { ServerManager, type ManagedServer } from "./server-manager.js";
+import type { SessionExpiredHandler } from "./http-session.js";
 import { ToolBridge } from "./tool-bridge.js";
 import { ResourceBridge } from "./resource-bridge.js";
 import { ConnectionCoordinator } from "./connection-coordinator.js";
@@ -172,6 +173,10 @@ export default async function (
   // WHY: a resources/* request can be the first call to hit an expired token, so it needs
   // the same re-authorization path as tools/call.
   resources.setAuthErrorCallback(handleAuthError);
+  const handleSessionExpired: SessionExpiredHandler = (serverName, staleClient, error, options) =>
+    manager.recoverExpiredSession(serverName, staleClient, error, options);
+  bridge.setSessionExpiredCallback(handleSessionExpired);
+  resources.setSessionExpiredCallback(handleSessionExpired);
 
   // ── 3. Session lifecycle ──────────────────────────────────────────────────
   pi.on("session_start", (event, ctx: ExtensionContext) =>

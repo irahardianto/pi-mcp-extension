@@ -15,6 +15,7 @@ import type { ExtensionAPI, ToolDefinition, ToolNamespace } from "@earendil-work
 import type { Settings } from "./config.js";
 import { ToolExposureRestore } from "./tool-exposure-restore.js";
 import { McpError } from "./errors.js";
+import type { SessionExpiredHandler } from "./http-session.js";
 import {
   discoverServerTools,
   readClientInstructions,
@@ -221,6 +222,7 @@ export class ToolBridge {
   /** Per server, raw MCP tool names of `direct` tools deactivated by `/tree` for one-shot restore (#333). */
   private readonly treeDeactivatedDirectTools = new Map<string, Set<string>>();
   private onAuthError?: ToolAuthErrorHandler | undefined;
+  private onSessionExpired?: SessionExpiredHandler | undefined;
   private onDiscoveryWarning?: ((message: string) => void) | undefined;
 
   constructor(settings: Settings, pi: PiExtensionAPI, autoEnableCodemode = true) {
@@ -233,6 +235,11 @@ export class ToolBridge {
   /** Register callback invoked when a mid-session tools/list or tools/call fails with 401/403. */
   setAuthErrorCallback(cb: ToolAuthErrorHandler): void {
     this.onAuthError = cb;
+  }
+
+  /** Register callback invoked when a stateful Streamable HTTP tools/call gets HTTP 404. */
+  setSessionExpiredCallback(cb: SessionExpiredHandler): void {
+    this.onSessionExpired = cb;
   }
 
   /** Register callback invoked when indirect MCP tools have neither reaching discovery tool active. */
@@ -1060,13 +1067,16 @@ export class ToolBridge {
       serverName,
       tool,
       client,
+      getClient: () => this.liveToolBindings.get(piName)?.client ?? client,
       exposure,
       namespace,
       getTimeoutMs: () => this.serverTimeouts.get(serverName) ?? this.settings.requestTimeoutMs,
       assertCallable: () => this._assertToolCallable(serverName, piName, tool.name),
-      // WHY: read the handler through `this` at call time — src/index.ts installs it after the
-      // bridge is constructed, and it is the caller for every server, so it takes the name.
+      // WHY: read the handlers through `this` at call time — src/index.ts installs them after the
+      // bridge is constructed, and they serve every server.
       onAuthError: (srv, err) => this.onAuthError?.(srv, err),
+      onSessionExpired: (srv, staleClient, err, opts) =>
+        this.onSessionExpired?.(srv, staleClient, err, opts) ?? Promise.resolve(undefined),
     });
     this.bridgeRegisteredNames.add(piName);
     this.sessionOwnedToolNames.add(piName);

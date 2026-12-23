@@ -18,6 +18,7 @@ import {
   type ReadResourceResult,
 } from "@modelcontextprotocol/sdk/types.js";
 import { AuthCancelledError, McpError } from "./errors.js";
+import type { SessionExpiredHandler } from "./http-session.js";
 import { isCancellationError, isOAuthUnauthorizedError, isSdkTimeoutError } from "./connect-policy.js";
 import { reportDiagnostic } from "./debug-log.js";
 import { redactSecrets } from "./secret-redaction.js";
@@ -463,6 +464,14 @@ function formatFailureDetail(err: unknown): string {
   return redactSecrets(sanitizeTerminalText(raw));
 }
 
+function assertRecoveredSupportsResources(client: Client, serverName: string): void {
+  // WHY: After 404 session recovery (e.g. rolling deploy), verify the replacement session
+  // still advertises MCP resources before replaying a catalog or read request.
+  if (typeof client.getServerCapabilities === "function" && !client.getServerCapabilities()?.resources) {
+    throw new McpError(`MCP server ${serverName} does not expose MCP resources`, serverName, "protocol");
+  }
+}
+
 /**
  * Caches each server's resource catalog and serves `resources/read` on demand.
  *
@@ -476,10 +485,16 @@ export class ResourceBridge {
   private readonly catalogs = new Map<string, CachedCatalog>();
   private readonly generations = new Map<string, number>();
   private onAuthError?: ((serverName: string, error: unknown) => Promise<void> | void) | undefined;
+  private onSessionExpired?: SessionExpiredHandler | undefined;
 
   /** Register callback invoked when a `resources/*` request fails with 401/403. */
   setAuthErrorCallback(cb: (serverName: string, error: unknown) => Promise<void> | void): void {
     this.onAuthError = cb;
+  }
+
+  /** Register callback invoked when a stateful Streamable HTTP `resources/*` request gets HTTP 404. */
+  setSessionExpiredCallback(cb: SessionExpiredHandler): void {
+    this.onSessionExpired = cb;
   }
 
   /** Drop a server's cached catalog after `notifications/resources/list_changed`. */
@@ -504,13 +519,22 @@ export class ResourceBridge {
     options: ResourceRequestOptions,
   ): Promise<ResourceCatalog> {
     if (options.signal?.aborted) throw new AuthCancelledError(serverName);
-    const generation = this._generation(serverName);
+    let generation = this._generation(serverName);
     const cached = this.catalogs.get(serverName);
     if (cached?.generation === generation) {
       return cloneCatalog(cached.catalog);
     }
     let truncated = false;
-    const catalog = await this._fetchCatalog(serverName, client, options, () => { truncated = true; });
+    const catalog = await this._fetchCatalog(serverName, client, options, {
+      onLimit: () => { truncated = true; },
+      onRecovered: () => {
+        // WHY: Session recovery ran `_shutdown` → `forget()`, bumping generation before the
+        // retry begins. Reset `truncated` and re-snapshot `generation` so a clean retry caches
+        // normally while any later `list_changed` still invalidates it.
+        truncated = false;
+        generation = this._generation(serverName);
+      },
+    });
     // WHY: only cache when the generation has not advanced while these pages were in flight;
     // otherwise a slow stale response would overwrite a newer generation's catalog or
     // repopulate a server that was forgotten while in flight.
@@ -529,11 +553,7 @@ export class ResourceBridge {
   ): Promise<PiResourceContent[]> {
     if (options.signal?.aborted) throw new AuthCancelledError(serverName);
     try {
-      const result = await raceWithAbort(
-        readResourceOnce(client, uri, options),
-        options.signal,
-        serverName,
-      );
+      const result = await this._readResourceWithRecovery(serverName, client, uri, options);
       return convertResourceContents(result.contents);
     } catch (err) {
       return await this._rethrowFailure(serverName, err, options.signal);
@@ -546,19 +566,72 @@ export class ResourceBridge {
     return this.generations.get(serverName) ?? 0;
   }
 
-  private async _fetchCatalog(
+  private async _tryRecoverSession(
+    serverName: string,
+    client: Client,
+    err: unknown,
+    options: ResourceRequestOptions,
+  ): Promise<Client | undefined> {
+    if (isCancellationError(err, options.signal) || !this.onSessionExpired) {
+      return undefined;
+    }
+    const recovered = await this.onSessionExpired(serverName, client, err, {
+      signal: options.signal,
+      timeoutMs: options.requestTimeoutMs,
+    });
+    if (options.signal?.aborted) {
+      throw new AuthCancelledError(serverName);
+    }
+    if (recovered) {
+      assertRecoveredSupportsResources(recovered, serverName);
+    }
+    return recovered;
+  }
+
+  private async _readResourceWithRecovery(
+    serverName: string,
+    client: Client,
+    uri: string,
+    options: ResourceRequestOptions,
+  ): Promise<ReadResourceResult> {
+    try {
+      return await raceWithAbort(readResourceOnce(client, uri, options), options.signal, serverName);
+    } catch (err) {
+      const recovered = await this._tryRecoverSession(serverName, client, err, options);
+      if (!recovered) throw err;
+      return await raceWithAbort(readResourceOnce(recovered, uri, options), options.signal, serverName);
+    }
+  }
+
+  private async _fetchCatalogPages(
     serverName: string,
     client: Client,
     options: ResourceRequestOptions,
     onLimit: () => void,
   ): Promise<ResourceCatalog> {
+    const pagination: CollectPagesOptions = { onLimit };
+    const resources = await listAllResources(client, serverName, options, pagination);
+    const templates = await listAllResourceTemplates(client, serverName, options, pagination);
+    return { resources, templates };
+  }
+
+  private async _fetchCatalog(
+    serverName: string,
+    client: Client,
+    options: ResourceRequestOptions,
+    hooks: { onLimit: () => void; onRecovered: () => void },
+  ): Promise<ResourceCatalog> {
     try {
-      const pagination: CollectPagesOptions = { onLimit };
-      const resources = await listAllResources(client, serverName, options, pagination);
-      const templates = await listAllResourceTemplates(client, serverName, options, pagination);
-      return { resources, templates };
+      return await this._fetchCatalogPages(serverName, client, options, hooks.onLimit);
     } catch (err) {
-      return await this._rethrowFailure(serverName, err, options.signal);
+      try {
+        const recovered = await this._tryRecoverSession(serverName, client, err, options);
+        if (!recovered) throw err;
+        hooks.onRecovered();
+        return await this._fetchCatalogPages(serverName, recovered, options, hooks.onLimit);
+      } catch (retryErr) {
+        return await this._rethrowFailure(serverName, retryErr, options.signal);
+      }
     }
   }
 
@@ -580,10 +653,11 @@ export class ResourceBridge {
     if (isOAuthUnauthorizedError(err)) {
       await this.onAuthError?.(serverName, err);
     }
+    const isTimeout = (err instanceof McpError && err.code === "timeout") || isSdkTimeoutError(err);
     throw new McpError(
       `MCP resource request failed for ${serverName}: ${formatFailureDetail(err)}`,
       serverName,
-      isSdkTimeoutError(err) ? "timeout" : "protocol",
+      isTimeout ? "timeout" : "protocol",
       err,
     );
   }

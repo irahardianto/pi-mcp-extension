@@ -8,6 +8,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 - Stop declaring previously direct MCP tools after narrowing them to `deferred` or `codemode` on reload or session resume, without dropping tools loaded through `tool_search` on other servers (#343).
+- Added TypeBox `outputSchema` and `structuredContent` to `mcp_list_resources` and `mcp_read_resource` (omitting `undefined` optional properties on resource-list entries to stay valid JSON) so `codemode` scripts receive structured catalog objects and image content blocks instead of dropped images or raw JSON strings (#341).
+
+## [1.16.21] - 2026-12-23
+
+### Fixed
+- When a stateful Streamable HTTP server answers HTTP 404 for an expired session, wait for the reconnection and retry the tool or resource request once on the new session, instead of failing it. The wait ends on the caller's abort or request timeout. Stateless 404s are not retried. Shutdown sends a best-effort session DELETE, bounded to one second (#348).
 
 ## [1.16.20] - 2026-12-17
 
