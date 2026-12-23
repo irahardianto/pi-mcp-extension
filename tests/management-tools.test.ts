@@ -1638,6 +1638,9 @@ await server.connect(new StdioServerTransport());
 it("exposes TypeBox outputSchema and structuredContent on mcp_read_resource for codemode (#341)", async () => {
   const TINY_PNG =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const SVG_XML = '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"></svg>';
+  const SVG_BASE64 = Buffer.from(SVG_XML, "utf8").toString("base64");
+  const INVALID_UTF8_BASE64 = Buffer.from([0xff, 0xfe, 0x00]).toString("base64");
   const mockExt = createMockExtension();
   const resources = new ResourceBridge();
   const resourceMap: Record<string, { contents: unknown[] }> = {
@@ -1647,8 +1650,17 @@ it("exposes TypeBox outputSchema and structuredContent on mcp_read_resource for 
     "res://empty": {
       contents: [{ uri: "res://empty", mimeType: "text/plain", text: "" }],
     },
+    "res://empty-list": {
+      contents: [],
+    },
     "res://image": {
       contents: [{ uri: "res://image", mimeType: "image/png", blob: TINY_PNG }],
+    },
+    "res://svg": {
+      contents: [{ uri: "res://svg", mimeType: "image/svg+xml", blob: SVG_BASE64 }],
+    },
+    "res://invalid-svg": {
+      contents: [{ uri: "res://invalid-svg", mimeType: "image/svg+xml", blob: INVALID_UTF8_BASE64 }],
     },
     "res://mixed": {
       contents: [
@@ -1703,8 +1715,20 @@ it("exposes TypeBox outputSchema and structuredContent on mcp_read_resource for 
       expectedContent: [{ type: "text", text: "" }],
     },
     {
+      uri: "res://empty-list",
+      expectedContent: [],
+    },
+    {
       uri: "res://image",
       expectedContent: [{ type: "image", data: TINY_PNG, mimeType: "image/png" }],
+    },
+    {
+      uri: "res://svg",
+      expectedContent: [{ type: "text", text: SVG_XML }],
+    },
+    {
+      uri: "res://invalid-svg",
+      expectedContent: [{ type: "text", text: "[Binary resource: res://invalid-svg (image/svg+xml, invalid UTF-8 payload)]" }],
     },
     {
       uri: "res://mixed",
@@ -1732,12 +1756,27 @@ it("exposes TypeBox outputSchema and structuredContent on mcp_read_resource for 
       uri,
       content: expectedContent,
     });
+    assert.notEqual(
+      result.structuredContent.content,
+      result.content,
+      `structuredContent.content for ${uri} must not alias result.content`,
+    );
+    for (let i = 0; i < result.content.length; i++) {
+      assert.notEqual(
+        result.structuredContent.content[i],
+        result.content[i],
+        `structuredContent.content[${i}] for ${uri} must not alias result.content[${i}]`,
+      );
+    }
   }
 
-  // Empty text and image-only resources remain distinct in structuredContent.
+  // Empty text, empty contents array, and image-only resources remain distinct in structuredContent.
   const emptyRes = await readResource.execute("", { server: "docs", uri: "res://empty" });
+  const emptyListRes = await readResource.execute("", { server: "docs", uri: "res://empty-list" });
   const imageRes = await readResource.execute("", { server: "docs", uri: "res://image" });
   assert.notDeepEqual(emptyRes.structuredContent, imageRes.structuredContent);
+  assert.notDeepEqual(emptyRes.structuredContent, emptyListRes.structuredContent);
+  assert.notDeepEqual(emptyListRes.structuredContent, imageRes.structuredContent);
 
   // Schema rejects malformed content entries.
   assert.equal(Value.Check(readResource.outputSchema, { server: "docs", uri: "res://x", content: [{ type: "audio" }] }), false);

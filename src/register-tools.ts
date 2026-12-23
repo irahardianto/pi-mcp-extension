@@ -250,7 +250,14 @@ export function registerManagementTools(
     annotations: { readOnlyHint: true },
     async execute(_id, { server, uri }, signal) {
       const content = await readResourceForTool(deps, server, uri, signal);
-      return { content, details: {}, structuredContent: { server, uri, content } };
+      // WHY: clone the array and blocks so downstream hooks/adapters normalizing `content`
+      // cannot mutate `structuredContent.content` (or vice versa).
+      const structuredContent = {
+        server,
+        uri,
+        content: content.map((block) => ({ ...block })),
+      };
+      return { content, details: {}, structuredContent };
     },
   });
 }
