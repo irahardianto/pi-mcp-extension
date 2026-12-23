@@ -46,6 +46,20 @@
       "lifecycle": "lazy"
     },
 
+    // ── Public HTTP servers without auth (streamable-http) ──────────────────
+    // Public endpoints may still require a non-default User-Agent header.
+
+    "healthvietnam": {
+      "transport": "streamable-http",
+      "url": "https://healthvietnam.com/mcp",
+      "description": "12 read-only clinical calculator, nutrition, and medical directory tools",
+      "headers": {
+        "User-Agent": "pi-mcp-extension/1.0"
+      },
+      "exposure": "deferred",
+      "lifecycle": "lazy"
+    },
+
     // ── Legacy SSE servers ─────────────────────────────────────────────────
     "legacy-sse-server": {
       "transport": "sse",
