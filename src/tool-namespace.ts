@@ -188,6 +188,28 @@ export function resolveAllServerNamespaceIds(
   return resolved;
 }
 
+/** Match Pi's script words against the same peer set used for tool registration. */
+export function reachedServerNames(
+  reach: "all" | readonly string[],
+  prefix: string,
+  serverNames: readonly string[],
+  ownerOf: (tool: string) => string | undefined,
+): readonly string[] {
+  if (reach === "all") return serverNames;
+  // A disambiguated namespace contains the entire unsuffixed peer name.
+  const namespaces = [...resolveAllServerNamespaceIds(prefix, serverNames)]
+    .sort(([, a], [, b]) => b.name.length - a.name.length);
+  const matches = new Set<string>();
+  for (const word of reach) {
+    // WHY: collision and truncation hashes on tool names differ from namespace hashes.
+    const match = ownerOf(word) ?? namespaces.find(([, ids]) =>
+      word.includes(ids.name) || ids.aliases.includes(word),
+    )?.[0];
+    if (match !== undefined) matches.add(match);
+  }
+  return [...matches];
+}
+
 /**
  * Resolve deterministic, collision-free `ToolNamespace` identifiers (`name` + `aliases`) for
  * `serverName` across `peerServerNames`.

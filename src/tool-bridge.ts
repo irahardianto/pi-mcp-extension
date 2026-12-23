@@ -262,6 +262,11 @@ export class ToolBridge {
     return this.settings.toolPrefix;
   }
 
+  /** Ownership survives deactivation while a server reconnects. */
+  getToolOwner(piName: string): string | undefined {
+    return this.toolOwners.get(piName);
+  }
+
   /** Whether `serverName` currently has live discovered tools registered on this bridge. */
   isServerActive(serverName: string): boolean {
     return this.activeServers.has(serverName);

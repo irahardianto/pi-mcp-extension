@@ -8,6 +8,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 - Added TypeBox `outputSchema` and `structuredContent` to `mcp_list_resources` and `mcp_read_resource` (omitting `undefined` optional properties on resource-list entries to stay valid JSON) so `codemode` scripts receive structured catalog objects and image content blocks instead of dropped images or raw JSON strings (#341).
+- Give recovering and newly registered MCP servers up to two seconds to finish tool discovery before `codemode`, `tool_search`, resource tools, or direct MCP calls run. The wait never starts an idle server (#324).
 
 ## [1.16.21] - 2026-12-23
 
