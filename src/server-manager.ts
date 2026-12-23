@@ -13,6 +13,7 @@
  */
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { AuthCancelledError, AuthRequiredError, McpError } from "./errors.js";
@@ -56,6 +57,7 @@ import {
   connectClientWithTimeout,
   createMcpClient,
   startHealthCheck,
+  AttemptWaits,
   type FormattedServerLog,
 } from "./mcp-client.js";
 import { runInitialToolDiscovery } from "./tool-discovery.js";
@@ -94,6 +96,8 @@ export interface ManagedServer {
   /** Pending retry timeout — cleared on shutdown to prevent ghost reconnects. */
   retryTimer: ReturnType<typeof setTimeout> | null;
   attempt?: Promise<void> | undefined;
+  /** Includes the teardown before a background restart installs its attempt. */
+  recovery?: Promise<void> | undefined;
   controller?: AbortController | undefined;
   generation?: number;
   /** Timestamp of the last state transition — used for the debug log's `ms` field. */
@@ -165,6 +169,7 @@ interface ShutdownOptions {
 export class ServerManager {
   private readonly servers = new Map<string, ManagedServer>();
   private readonly httpSessions = new HttpSessionTracker();
+  private readonly attemptWaits = new AttemptWaits();
   private settings: Settings;
   private onToolRefresh: ToolRefreshCallback | null = null;
   private onResourceListChanged: ((name: string) => void) | null = null;
@@ -398,6 +403,19 @@ export class ServerManager {
         server.controller = undefined;
       }
     }
+  }
+
+  /** Observe only work already in progress. Never initiate a connection or request auth. */
+  async waitForInFlight(
+    serverNames: Iterable<string>,
+    options: { signal?: AbortSignal | undefined; timeoutMs: number },
+  ): Promise<void> {
+    // Keep the original entries across awaits, even if a later session reuses a name.
+    const servers = Array.from(serverNames, (name) => this.servers.get(name));
+    await this.attemptWaits.wait(
+      () => servers.flatMap((server) => server?.recovery ?? server?.attempt ?? []),
+      options,
+    );
   }
 
   async stopServer(name: string): Promise<void> {
@@ -742,7 +760,7 @@ export class ServerManager {
     shutdownOptions?: ShutdownOptions,
   ): void {
     const errorGeneration = server.generation ?? 0;
-    setImmediate(() => {
+    server.recovery = nextTurn().then(() => {
       if (
         (server.generation ?? 0) !== errorGeneration ||
         server.state !== "ready" ||
@@ -751,7 +769,7 @@ export class ServerManager {
       ) {
         return;
       }
-      void this._recover(server, server.cwd ?? cwd, shutdownOptions);
+      return this._recover(server, server.cwd ?? cwd, shutdownOptions);
     });
   }
 
@@ -1135,16 +1153,29 @@ export class ServerManager {
     cwd: string,
     shutdownOptions?: ShutdownOptions,
   ): Promise<void> {
+    const recovery = this._restart(server, cwd, shutdownOptions);
+    server.recovery = recovery;
+    try {
+      await recovery;
+    } finally {
+      if (server.recovery === recovery) server.recovery = undefined;
+    }
+  }
+
+  private async _restart(
+    server: ManagedServer,
+    cwd: string,
+    shutdownOptions?: ShutdownOptions,
+  ): Promise<void> {
     const recoveryGeneration = (server.generation ?? 0) + 1;
     await this._shutdown(server, shutdownOptions);
-    if (server.generation === recoveryGeneration) {
-      // An external stop during cleanup increments the generation again.
-      queueMicrotask(() => {
-        if (server.generation !== recoveryGeneration) return;
-        void this.startServer(server.name, cwd).catch((err) => {
-          this._reportBackgroundRecoveryFailure(server, err);
-        });
-      });
+    // Preserve the microtask handoff so an external stop can supersede this recovery.
+    await Promise.resolve();
+    if (server.generation !== recoveryGeneration) return;
+    try {
+      await this.startServer(server.name, cwd);
+    } catch (err) {
+      this._reportBackgroundRecoveryFailure(server, err);
     }
   }
 
@@ -1173,6 +1204,7 @@ export class ServerManager {
     server.controller?.abort();
     server.controller = undefined;
     server.attempt = undefined;
+    server.recovery = undefined;
     server.generation = (server.generation ?? 0) + 1;
 
     if (server.retryTimer) {

@@ -25,6 +25,8 @@ import { registerManagementTools } from "./register-tools.js";
 import { ServerManager, type ManagedServer } from "./server-manager.js";
 import type { SessionExpiredHandler } from "./http-session.js";
 import { ToolBridge } from "./tool-bridge.js";
+import { MANAGEMENT_TOOL_NAMES } from "./tool-names.js";
+import { reachedServerNames } from "./tool-namespace.js";
 import { ResourceBridge } from "./resource-bridge.js";
 import { ConnectionCoordinator } from "./connection-coordinator.js";
 import { CallbackServer } from "./callback-server.js";
@@ -51,6 +53,9 @@ export {
   startupAuthNowOption,
   startupAuthLaterOption,
 } from "./startup-auth.js";
+
+// Let quick reconnects finish discovery without holding a turn through the retry schedule.
+const TOOL_CALL_WAIT_MS = 2_000;
 
 export default async function (
   pi: ExtensionAPI,
@@ -257,6 +262,7 @@ export default async function (
     // folds back into `systemPromptOptions.selectedTools` after all handlers finish.
     syncMcpServersPromptSection(event?.systemPromptOptions?.sections, manager, bridge, pi);
   });
+  pi.on("tool_call", (event, ctx) => waitForReachedServers(pi, manager, bridge, { ...event, signal: ctx.signal }));
   pi.on("tool_execution_end", (_event, ctx) => {
     bridge.exposureRestore.save(ctx);
     normalizeActiveTools();
@@ -303,6 +309,41 @@ export default async function (
     );
 
   registerManagementTools(pi, { manager, coordinator, bridge, resources, getProvenance });
+}
+
+async function waitForReachedServers(
+  pi: ExtensionAPI,
+  manager: ServerManager,
+  bridge: ToolBridge,
+  call: { toolName: string; input: Record<string, unknown>; signal: AbortSignal | undefined },
+): Promise<void> {
+  // Let a just-enqueued mcp_servers_change stage its eager starts first.
+  await Promise.resolve();
+  const servers = manager.getAllServers();
+  if (call.signal?.aborted || !servers.some((s) => (s.recovery ?? s.attempt) !== undefined)) return;
+  const names = serversForToolCall(pi, bridge, servers, call);
+  await manager.waitForInFlight(names, { signal: call.signal, timeoutMs: TOOL_CALL_WAIT_MS });
+}
+
+function serversForToolCall(
+  pi: ExtensionAPI,
+  bridge: ToolBridge,
+  servers: readonly ManagedServer[],
+  { toolName, input }: { toolName: string; input: Record<string, unknown> },
+): readonly string[] {
+  const owner = bridge.getToolOwner(toolName);
+  if (owner !== undefined) return [owner];
+  if (toolName === MANAGEMENT_TOOL_NAMES.listResources || toolName === MANAGEMENT_TOOL_NAMES.readResource) {
+    return typeof input.server === "string" && input.server ? [input.server] : servers.map((s) => s.name);
+  }
+  const tool = pi.getAllTools?.().find((candidate) => candidate.name === toolName);
+  if (typeof tool?.reachesTools !== "function") return [];
+  return reachedServerNames(
+    tool.reachesTools(input),
+    bridge.getToolPrefix(),
+    servers.map((s) => s.name),
+    (word) => bridge.getToolOwner(word),
+  );
 }
 
 function restoreSessionTreeTools(manager: ServerManager, bridge: ToolBridge): void {

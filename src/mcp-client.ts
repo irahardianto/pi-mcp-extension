@@ -44,7 +44,7 @@ import { sanitizeTerminalText } from "./terminal-text.js";
 // ─── Timer injection ──────────────────────────────────────────────────────────
 
 /**
- * Timer functions used by the connect race guard, ping deadline, and health-check
+ * Timer functions used by the tool wait, connect race guard, ping deadline, and health-check
  * scheduler.
  *
  * WHY: tests drive every deadline through a fake clock instead of wall-clock sleeps, so
@@ -67,6 +67,60 @@ function resolveTimerDeps(deps?: Partial<McpClientTimerDeps> | undefined): McpCl
     setInterval: deps?.setInterval ?? setInterval,
     clearInterval: deps?.clearInterval ?? clearInterval,
   };
+}
+
+/**
+ * Bound one tool call's wait without cancelling the shared connection attempts.
+ * Resolves `false` when the deadline or abort ended the wait first, else `true`.
+ */
+export async function waitForAttempts(
+  pending: () => Promise<void>[],
+  options: { signal?: AbortSignal | undefined; timeoutMs: number },
+  deps?: Partial<McpClientTimerDeps>,
+): Promise<boolean> {
+  const { signal, timeoutMs } = options;
+  let attempts = pending();
+  if (!attempts.length) return true;
+  if (signal?.aborted || timeoutMs <= 0) return false;
+  const timers = resolveTimerDeps(deps);
+  let onAbort!: () => void;
+  const cancelled = new Promise<void>((resolve) => { onAbort = () => resolve(); });
+  const timer = timers.setTimeout(onAbort, timeoutMs);
+  try {
+    signal?.addEventListener("abort", onAbort, { once: true });
+    // WHY: another attempt can start while a peer is still connecting. Follow each
+    // promise once under the original deadline. The connect owner reports failures.
+    const seen = new Set<Promise<void>>();
+    while (attempts.length > 0) {
+      const settled = await Promise.race([Promise.allSettled(attempts), cancelled]);
+      if (!settled) return false;
+      for (const attempt of attempts) seen.add(attempt);
+      attempts = pending().filter((attempt) => !seen.has(attempt));
+    }
+    return true;
+  } finally {
+    timers.clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+/** Tool-call waits that share a memory of the attempts one of them already timed out on. */
+export class AttemptWaits {
+  private readonly expired = new WeakSet<Promise<void>>();
+
+  async wait(
+    attempts: () => Promise<void>[],
+    options: { signal?: AbortSignal | undefined; timeoutMs: number },
+  ): Promise<void> {
+    const pending = () => attempts().filter((attempt) => !this.expired.has(attempt));
+    const settled = await waitForAttempts(pending, options);
+    // WHY: an attempt in retry backoff can run for most of a minute. Once one call has
+    // waited the full bound on it, later calls (each inner codemode call fires
+    // tool_call) go straight through instead of paying the bound again.
+    if (!settled && options.timeoutMs > 0 && !options.signal?.aborted) {
+      for (const attempt of pending()) this.expired.add(attempt);
+    }
+  }
 }
 
 // ─── Handshake race & timeout normalization ───────────────────────────────────
