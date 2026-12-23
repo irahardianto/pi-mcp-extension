@@ -38,6 +38,7 @@ import {
 import { createTransport } from "./transport-factory.js";
 import {
   HttpSessionTracker,
+  isStreamableHttpSessionExpiredError,
   planClientErrorRecovery,
   prepareHttpShutdownCloses,
   terminateFailedConnectSession,
@@ -717,8 +718,10 @@ export class ServerManager {
       // The ping error is intentionally not kept on lastError because _recover() →
       // _shutdown() synchronously resets lastError during teardown before any reader
       // observes it; if reconnection fails, _recover() records the failure there.
-      onPingFailure: () => {
-        void this._recover(server, server.cwd ?? cwd);
+      onPingFailure: (err) => {
+        void this._recover(server, server.cwd ?? cwd, {
+          skipSessionDelete: isStreamableHttpSessionExpiredError(err, server.transport),
+        });
       },
     });
   }

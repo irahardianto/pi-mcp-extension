@@ -1,7 +1,10 @@
 import { describe, it, type TestContext } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { once } from "node:events";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { JSONRPCMessageSchema } from "@modelcontextprotocol/sdk/types.js";
 import {
   StreamableHTTPClientTransport,
@@ -49,7 +52,7 @@ interface FixtureState {
 
 async function createHttpFixture(
   t: TestContext,
-  options?: { requestTimeoutMs?: number; auth?: boolean },
+  options?: { requestTimeoutMs?: number; auth?: boolean; healthCheckIntervalMs?: number },
 ) {
   const state: FixtureState = {
     initializes: 0,
@@ -150,6 +153,8 @@ async function createHttpFixture(
             result = { resources: [{ uri: "test:one", name: "one" }] };
           } else if (message.method === "resources/templates/list") {
             result = { resourceTemplates: [] };
+          } else if (message.method === "ping") {
+            result = {};
           } else {
             result = state.toolResultForInit(state.initializes);
           }
@@ -178,23 +183,34 @@ async function createHttpFixture(
   const address = http.address();
   assert.ok(address && typeof address !== "string");
 
+  // WHY: Isolate OAuth state storage in a per-test temp directory so tests never read or
+  // mutate the host developer's ~/.pi/agent/mcp-auth/ files.
+  const storageDir = options?.auth
+    ? mkdtempSync(join(tmpdir(), "pi-mcp-http-session-"))
+    : undefined;
   const settings = {
     toolPrefix: "mcp",
     requestTimeoutMs: options?.requestTimeoutMs ?? 2000,
     maxRetries: 0,
   };
-  const manager = new ServerManager({
-    settings,
-    mcpServers: {
-      test: {
-        transport: "streamable-http",
-        args: [],
-        url: `http://127.0.0.1:${address.port}/mcp`,
-        lifecycle: "lazy",
-        ...(options?.auth ? { auth: { type: "oauth" as const } } : {}),
+  const manager = new ServerManager(
+    {
+      settings,
+      mcpServers: {
+        test: {
+          transport: "streamable-http",
+          args: [],
+          url: `http://127.0.0.1:${address.port}/mcp`,
+          lifecycle: "lazy",
+          ...(options?.auth ? { auth: { type: "oauth" as const } } : {}),
+          ...(options?.healthCheckIntervalMs !== undefined
+            ? { healthCheckIntervalMs: options.healthCheckIntervalMs }
+            : {}),
+        },
       },
     },
-  });
+    storageDir,
+  );
   const pi = createMockExtension();
   const bridge = new ToolBridge(settings, pi.api);
   const resources = new ResourceBridge();
@@ -221,6 +237,9 @@ async function createHttpFixture(
     await manager.shutdownAll();
     http.closeAllConnections();
     await new Promise<void>((resolve) => http.close(() => resolve()));
+    if (storageDir) {
+      rmSync(storageDir, { recursive: true, force: true });
+    }
   });
 
   return {
@@ -254,12 +273,14 @@ describe("isStreamableHttpSessionExpiredError", () => {
     const stateless = new StreamableHTTPClientTransport(new URL("http://127.0.0.1:9/mcp"));
     const post404 = new StreamableHTTPError(404, "Error POSTing to endpoint: Session not found");
     const get404 = new StreamableHTTPError(404, "Failed to open SSE stream: Not Found");
+    const delete404 = new StreamableHTTPError(404, "Failed to terminate session: Not Found");
     const post500 = new StreamableHTTPError(500, "Error POSTing to endpoint: boom");
 
     assert.equal(isStreamableHttpSessionExpiredError(post404, stateful), true);
     assert.equal(isStreamableHttpSessionExpiredError(post404, stateless), false);
     assert.equal(isStreamableHttpSessionExpiredError(post404, undefined), false);
     assert.equal(isStreamableHttpSessionExpiredError(get404, stateful), false);
+    assert.equal(isStreamableHttpSessionExpiredError(delete404, stateful), false);
     assert.equal(isStreamableHttpSessionExpiredError(post500, stateful), false);
     assert.equal(isStreamableHttpSessionExpiredError(new Error("404"), stateful), false);
   });
@@ -560,6 +581,81 @@ describe("stateful Streamable HTTP 404 session recovery", () => {
     assert.equal(f.state.initializes, 1);
   });
 
+  it("stopServer mid-404-recovery surfaces original 404 (not AuthCancelledError) on tools and resources", async (t) => {
+    const f = await createHttpFixture(t);
+    const { call } = await f.connect();
+
+    // 1. tools/call interrupted by external stopServer while re-initialize is held open.
+    let releaseInit1!: () => void;
+    f.state.holdReinitialize = new Promise<void>((resolve) => { releaseInit1 = resolve; });
+    t.after(() => releaseInit1());
+    let init1Arrived!: () => void;
+    const init1Ready = new Promise<void>((resolve) => { init1Arrived = resolve; });
+    f.state.onReinitialize = () => init1Arrived();
+    f.state.failures = 1;
+
+    const pendingTool = call();
+    await init1Ready;
+    const stop1 = f.manager.stopServer("test");
+    await assert.rejects(
+      pendingTool,
+      (err: unknown) => err instanceof McpError && /Error POSTing/.test(err.message),
+    );
+    releaseInit1();
+    await stop1;
+    assert.equal(f.manager.getServer("test")?.state, "stopped");
+    assert.equal(f.recoveryFailures.length, 0);
+
+    // 2. resources/read and getCatalog interrupted by external stopServer while re-initialize is held open.
+    f.state.holdReinitialize = undefined;
+    f.state.onReinitialize = undefined;
+    await f.connect();
+    let releaseInit2!: () => void;
+    f.state.holdReinitialize = new Promise<void>((resolve) => { releaseInit2 = resolve; });
+    t.after(() => releaseInit2());
+    let init2Arrived!: () => void;
+    const init2Ready = new Promise<void>((resolve) => { init2Arrived = resolve; });
+    f.state.onReinitialize = () => init2Arrived();
+    f.state.failures = 2;
+
+    const liveClient = f.manager.getServer("test")!.client!;
+    const pendingRead = f.resources.readResource("test", liveClient, "test:one", { requestTimeoutMs: 2000 });
+    const pendingCatalog = f.resources.getCatalog("test", liveClient, { requestTimeoutMs: 2000 });
+    await init2Ready;
+    const stop2 = f.manager.stopServer("test");
+
+    for (const pending of [pendingRead, pendingCatalog]) {
+      await assert.rejects(
+        pending,
+        (err: unknown) =>
+          !(err instanceof AuthCancelledError) &&
+          err instanceof McpError &&
+          /Error POSTing/.test(err.message),
+      );
+    }
+    releaseInit2();
+    await stop2;
+    assert.equal(f.manager.getServer("test")?.state, "stopped");
+  });
+
+  it("health-check ping 404 recovers cleanly without sending a redundant HTTP DELETE", async (t) => {
+    const f = await createHttpFixture(t, { healthCheckIntervalMs: 30 });
+    let reinitDone!: () => void;
+    const recovered = new Promise<void>((resolve) => { reinitDone = resolve; });
+    f.manager.setServerReadyCallback(() => {
+      if (f.state.initializes >= 2) reinitDone();
+    });
+
+    await f.connect();
+    f.state.failMethod = "ping";
+    f.state.failures = 1;
+    await recovered;
+
+    assert.equal(f.state.initializes, 2);
+    assert.equal(f.state.deletes, 0);
+    assert.equal(f.manager.getServer("test")?.state, "ready");
+  });
+
   it("recoverExpiredSession rejects without starting recovery when signal is already aborted", async (t) => {
     const f = await createHttpFixture(t);
     const { client } = await f.connect();
@@ -641,6 +737,15 @@ describe("Streamable HTTP session DELETE on shutdown", () => {
     await assert.rejects(f.manager.startServer("test", process.cwd()));
     assert.equal(f.state.initializes, 1);
     assert.equal(f.state.deletes, 1);
+    assert.equal(f.manager.getServer("test")?.state, "stopped");
+  });
+
+  it("failed connect after initialize with HTTP 404 skips redundant DELETE", async (t) => {
+    const f = await createHttpFixture(t);
+    f.state.failToolsListStatus = 404;
+    await assert.rejects(f.manager.startServer("test", process.cwd()));
+    assert.equal(f.state.initializes, 1);
+    assert.equal(f.state.deletes, 0);
     assert.equal(f.manager.getServer("test")?.state, "stopped");
   });
 });

@@ -16,13 +16,16 @@ import {
 } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { ErrorCode, McpError as SdkMcpError } from "@modelcontextprotocol/sdk/types.js";
-import { AuthCancelledError } from "./errors.js";
+import { AuthCancelledError, McpError } from "./errors.js";
 
 /** Maximum time shutdown waits for the advisory Streamable HTTP `DELETE` request. */
 export const HTTP_SESSION_DELETE_TIMEOUT_MS = 1_000;
 
-/** The SDK's optional standalone-SSE GET probe error text (not an expired POST session). */
-const POST_ONLY_SSE_PROBE = /Failed to open SSE stream:/i;
+/**
+ * SDK Streamable HTTP errors that can carry status 404 from non-POST endpoints
+ * (optional standalone-SSE GET probe and best-effort session DELETE).
+ */
+const NON_POST_HTTP_404 = /Failed to open SSE stream:|Failed to terminate session:/i;
 
 /** Injectable timer surface so unit tests can drive deadlines deterministically. */
 export interface SessionTimerDeps {
@@ -95,7 +98,7 @@ function isHttp404PostError(err: unknown): boolean {
   return (
     err instanceof StreamableHTTPError &&
     err.code === 404 &&
-    !POST_ONLY_SSE_PROBE.test(err.message)
+    !NON_POST_HTTP_404.test(err.message)
   );
 }
 
@@ -105,8 +108,8 @@ function isHttp404PostError(err: unknown): boolean {
  *
  * WHY: Requiring `transport instanceof StreamableHTTPClientTransport` AND a non-empty
  * `transport.sessionId` guarantees a stateless HTTP 404 is never retried. Excluding
- * `Failed to open SSE stream:` avoids misclassifying a POST-only server's optional GET
- * probe answering 404.
+ * `Failed to open SSE stream:` and `Failed to terminate session:` avoids misclassifying
+ * non-POST 404 responses (a POST-only server's GET probe or an already-expired DELETE).
  */
 export function isStreamableHttpSessionExpiredError(
   err: unknown,
@@ -205,11 +208,30 @@ export class HttpSessionTracker {
       : null;
     if (!lookup) return undefined;
     if (lookup.kind === "ready") return lookup.client;
-    return awaitSessionRecovery(lookup.promise, {
-      signal: options?.signal,
-      timeoutMs: options?.timeoutMs ?? deps.resolveTimeoutMs(),
-      serverName: server.name,
-    });
+    return this._awaitRecovery(lookup.promise, deps);
+  }
+
+  private async _awaitRecovery(
+    promise: Promise<Client>,
+    deps: RecoverHttpSessionDeps,
+  ): Promise<Client | undefined> {
+    const { server, options } = deps;
+    try {
+      return await awaitSessionRecovery(promise, {
+        signal: options?.signal,
+        timeoutMs: options?.timeoutMs ?? deps.resolveTimeoutMs(),
+        serverName: server.name,
+      });
+    } catch (err) {
+      // WHY: When an external /mcp:stop or session_shutdown cancels the shared recovery while
+      // this caller's own signal was NOT aborted, fall back to rethrowing the caller's original
+      // 404 (matching a stop that beat recovery start) rather than surfacing "Authentication
+      // cancelled" or aborting multi-server mcp_list_resources.
+      if (err instanceof AuthCancelledError && !options?.signal?.aborted) {
+        return undefined;
+      }
+      throw err;
+    }
   }
 
   private _getOrStart(deps: RecoverHttpSessionDeps): SessionRecoveryLookup {
@@ -227,45 +249,58 @@ export class HttpSessionTracker {
     if (server.state !== "ready" || server.client !== staleClient) {
       return null;
     }
-    const promise = this._runRecovery(deps);
-    this.activeRecoveries.set(server, { staleClient, promise });
+    const promise = this._startRecovery(deps);
     return { kind: "pending", promise };
   }
 
-  private _runRecovery(deps: RecoverHttpSessionDeps): Promise<Client> {
+  private _startRecovery(deps: RecoverHttpSessionDeps): Promise<Client> {
     const { server, staleClient } = deps;
-    const expectedGeneration = (server.generation ?? 0) + 1;
-    const cwd = server.cwd ?? process.cwd();
-    const promise = (async (): Promise<Client> => {
-      try {
-        await deps.shutdownForRecovery();
-        if (server.generation !== expectedGeneration) {
-          throw new AuthCancelledError(server.name);
-        }
-        await deps.startServer(server.cwd ?? cwd);
-        const nextClient = isReplacementReady(server, expectedGeneration, staleClient);
-        if (!nextClient) {
-          throw new AuthCancelledError(server.name);
-        }
-        this.replacedClients.set(staleClient, nextClient);
-        return nextClient;
-      } catch (err) {
-        deps.onRecoveryFailure(err);
-        throw err;
-      } finally {
-        if (this.activeRecoveries.get(server)?.staleClient === staleClient) {
-          this.activeRecoveries.delete(server);
-        }
-        await staleClient.close().catch(() => {
-          // WHY: Best-effort close of the already-expired HTTP client after recovery settles.
-        });
-      }
-    })();
+    // WHY: Schedule on a microtask so activeRecoveries is populated BEFORE shutdownForRecovery()
+    // runs (giving any synchronous onServerStopped listener visibility of getDeferredStaleClient
+    // and preventing a stranded entry on synchronous throw) while still executing before any
+    // setImmediate fallback from _scheduleErrorRecovery().
+    const promise = Promise.resolve().then(() => this._executeRecovery(deps));
+    this.activeRecoveries.set(server, { staleClient, promise });
     promise.catch(() => {
       // WHY: Callers may abort or time out before the shared recovery settles; its failure
       // is already reported by onRecoveryFailure and must never go unhandled.
     });
     return promise;
+  }
+
+  private async _executeRecovery(deps: RecoverHttpSessionDeps): Promise<Client> {
+    const { server, staleClient } = deps;
+    let expectedGeneration: number | undefined;
+    try {
+      if (server.state !== "ready" || server.client !== staleClient) {
+        throw new AuthCancelledError(server.name);
+      }
+      expectedGeneration = (server.generation ?? 0) + 1;
+      const cwd = server.cwd ?? process.cwd();
+      await deps.shutdownForRecovery();
+      if (server.generation !== expectedGeneration) {
+        throw new AuthCancelledError(server.name);
+      }
+      await deps.startServer(server.cwd ?? cwd);
+      const nextClient = isReplacementReady(server, expectedGeneration, staleClient);
+      if (!nextClient) {
+        throw new AuthCancelledError(server.name);
+      }
+      this.replacedClients.set(staleClient, nextClient);
+      return nextClient;
+    } catch (err) {
+      if (expectedGeneration !== undefined && server.generation === expectedGeneration) {
+        deps.onRecoveryFailure(err);
+      }
+      throw err;
+    } finally {
+      if (this.activeRecoveries.get(server)?.staleClient === staleClient) {
+        this.activeRecoveries.delete(server);
+      }
+      await staleClient.close().catch(() => {
+        // WHY: Best-effort close of the already-expired HTTP client after recovery settles.
+      });
+    }
   }
 }
 
@@ -314,7 +349,10 @@ export async function terminateFailedConnectSession(
   transport: Transport | undefined,
   err: unknown,
 ): Promise<void> {
-  if (!isStreamableHttpSessionExpiredError(err, transport)) {
+  // WHY: discoverServerTools() wraps initial tools/list failures in McpError(..., cause);
+  // unwrap the cause so a stateful 404 during initial discovery skips the redundant DELETE.
+  const rootError = err instanceof McpError && err.cause !== undefined ? err.cause : err;
+  if (!isStreamableHttpSessionExpiredError(rootError, transport)) {
     await terminateHttpSession(transport);
   }
 }
