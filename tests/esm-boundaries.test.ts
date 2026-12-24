@@ -62,6 +62,7 @@ const RUNTIME_MODULES = [
   "index.ts",
   "mcp-client.ts",
   "oauth-provider.ts",
+  "oauth-refresh.ts",
   "oauth-state-store.ts",
   "oauth-status.ts",
   "register-commands.ts",

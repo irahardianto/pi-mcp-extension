@@ -7,6 +7,7 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Fixed
+- Serialize concurrent silent OAuth `401` refreshes on `streamable-http` and `sse` transports (such as Streamable HTTP's background `GET /mcp` SSE probe racing with `POST /mcp`, parallel tool calls, or overlapping transports sharing an OAuth state file) through a single-flight refresh coordinator (`src/oauth-refresh.ts`) so single-use rotating refresh tokens are not replayed in duplicate `POST /token` requests and late `401` retries do not trip the SDK's `_hasCompletedAuthFlow` circuit breaker; also harden `McpOAuthProvider` silent token invalidation to preserve unobserved same-provider rotations and re-check disk peer rotations under the auth lock before deleting tokens.
 - Added TypeBox `outputSchema` and `structuredContent` to `mcp_list_resources` and `mcp_read_resource` (omitting `undefined` optional properties on resource-list entries to stay valid JSON) so `codemode` scripts receive structured catalog objects and image content blocks instead of dropped images or raw JSON strings (#341).
 
 ## [1.16.21] - 2026-12-23

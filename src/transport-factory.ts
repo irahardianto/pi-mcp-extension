@@ -15,9 +15,16 @@ import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
 import { McpError } from "./errors.js";
 import type { ServerConfig } from "./config.js";
+import { statePath } from "./auth-lock.js";
 import { McpOAuthProvider } from "./oauth-provider.js";
+import { canonicalServerUrl } from "./oauth-policy.js";
+import {
+  createOAuthRefreshCoordinator,
+  createOAuthRefreshFetch,
+} from "./oauth-refresh.js";
 import {
   createChallengeCaptureFetch,
+  createHeadersFetch,
   isAuthorizationHeader,
   stripAuthorizationHeader,
   type CapturedAuthChallenge,
@@ -31,6 +38,8 @@ export interface CreateTransportOptions {
   cwd?: string | undefined;
   onAuthChallenge?: ((challenge: CapturedAuthChallenge) => void) | undefined;
 }
+
+const sharedOAuthRefreshCoordinator = createOAuthRefreshCoordinator();
 
 function resolveEnv(extra?: Record<string, string>): Record<string, string> {
   // Build clean env: process.env may contain undefined values,
@@ -66,24 +75,41 @@ function createOAuthProvider(
   });
 }
 
-function resolveChallengeFetch(
-  config: ServerConfig,
-  authProvider: McpOAuthProvider | undefined,
-  onAuthChallenge: ((challenge: CapturedAuthChallenge) => void) | undefined,
-): typeof fetch | undefined {
-  if (!config.auth || !config.url || !onAuthChallenge) return undefined;
-  return createChallengeCaptureFetch(
-    config.url,
-    (challenge) =>
-      onAuthChallenge({
-        ...challenge,
-        grantedScope: authProvider?.getLastTokenScope(),
-      }),
-    {
-      rejectInsufficientScope: config.transport === "sse",
-      capture403PostOnly: config.transport === "streamable-http",
-    },
-  );
+interface ResolveTransportFetchParams {
+  serverName: string;
+  config: ServerConfig;
+  storageDir: string | undefined;
+  staticHeaders: Record<string, string> | undefined;
+  authProvider: McpOAuthProvider | undefined;
+  onAuthChallenge: ((challenge: CapturedAuthChallenge) => void) | undefined;
+}
+
+function resolveTransportFetch(params: ResolveTransportFetchParams): typeof fetch | undefined {
+  const { serverName, config, storageDir, staticHeaders, authProvider, onAuthChallenge } = params;
+  if (!config.auth || !config.url || !authProvider) return undefined;
+  const challengeFetch = onAuthChallenge
+    ? createChallengeCaptureFetch(
+        config.url,
+        (challenge) =>
+          onAuthChallenge({
+            ...challenge,
+            grantedScope: authProvider.getLastTokenScope(),
+          }),
+        {
+          rejectInsufficientScope: config.transport === "sse",
+          capture403PostOnly: config.transport === "streamable-http",
+        },
+      )
+    : undefined;
+  return createOAuthRefreshFetch({
+    serverUrl: config.url,
+    authProvider,
+    baseFetch: challengeFetch,
+    authFetch: createHeadersFetch(staticHeaders),
+    coordinator: sharedOAuthRefreshCoordinator,
+    coordinatorKey: `${statePath(serverName, storageDir)}\0${canonicalServerUrl(config.url)}`,
+    return401OnGetFailure: config.transport === "sse",
+  });
 }
 
 /**
@@ -238,7 +264,14 @@ export function createTransport(
   }
   const requestInit = createRequestInit(staticHeaders);
   const authProvider = createOAuthProvider(serverName, config, storageDir);
-  const challengeFetch = resolveChallengeFetch(config, authProvider, options?.onAuthChallenge);
+  const transportFetch = resolveTransportFetch({
+    serverName,
+    config,
+    storageDir,
+    staticHeaders,
+    authProvider,
+    onAuthChallenge: options?.onAuthChallenge,
+  });
 
   switch (config.transport) {
     case "stdio":
@@ -249,12 +282,12 @@ export function createTransport(
     case "streamable-http":
       return instrumentTransportMessageOrder(
         serverName,
-        createStreamableHttpTransport(config, requestInit, authProvider, challengeFetch),
+        createStreamableHttpTransport(config, requestInit, authProvider, transportFetch),
       );
     case "sse":
       return instrumentTransportMessageOrder(
         serverName,
-        createSseTransport(config, requestInit, authProvider, challengeFetch),
+        createSseTransport(config, requestInit, authProvider, transportFetch),
       );
   }
 }
