@@ -7,6 +7,8 @@ import type {
   ExtensionCommandContext,
 } from "@earendil-works/pi-coding-agent";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { parseBuiltinMcpAction } from "./builtin-mcp.js";
+import type { BuiltinMcpSetup } from "./builtin-mcp-setup.js";
 import {
   authArgumentCompletions,
   parseAuthArguments,
@@ -32,6 +34,8 @@ export interface RegisterCommandsDeps {
   resources: ResourceBridge;
   /** Session config provenance (file origins merged with extension-registered servers). */
   getProvenance: () => ConfigProvenance;
+  /** Absent before Pi 1.x, which has no `builtin:mcp`. */
+  builtinMcp?: BuiltinMcpSetup | undefined;
 }
 
 /** Enriched `/mcp <name>` view: provenance, tool counts, credentials, failure hints, output. */
@@ -63,12 +67,37 @@ function notifyCommand(ctx: ExtensionCommandContext, message: string, level: "in
   if (!ctx.hasUI) writeHeadlessCommandOutput(message);
 }
 
+/** One line for `/mcp` while the `builtin:mcp` setting is undecided. */
+async function builtinMcpHint(setup: BuiltinMcpSetup | undefined): Promise<string | undefined> {
+  try {
+    if (!(await setup?.isPending())) return undefined;
+    return "Pi's built-in MCP is still enabled. Run /mcp:builtin disable to silence its startup warning.";
+  } catch (err) {
+    // WHY: Pi reports an unreadable settings.json itself; server status must still render.
+    return `Could not check Pi's built-in MCP setting: ${formatErrorMessage(err)}`;
+  }
+}
+
+async function handleMcpBuiltin(args: string, ctx: ExtensionCommandContext, setup: BuiltinMcpSetup): Promise<void> {
+  const action = parseBuiltinMcpAction(args);
+  if (!action) {
+    notifyCommand(ctx, "Usage: /mcp:builtin <enable|disable>", "error");
+    return;
+  }
+  try {
+    notifyCommand(ctx, await setup.apply(action), "info");
+  } catch (err) {
+    notifyCommand(ctx, `pi-mcp: Could not ${action} Pi's built-in MCP: ${formatErrorMessage(err)}`, "error");
+  }
+}
+
 async function handleMcpStatus(args: string, ctx: ExtensionCommandContext, deps: RegisterCommandsDeps): Promise<void> {
   const { manager } = deps;
   const serverName = args.trim();
   if (!serverName) {
     // Summary view: all servers
-    notifyCommand(ctx, manager.getStatusSummary(), "info");
+    const summary = [manager.getStatusSummary(), ctx.hasUI ? await builtinMcpHint(deps.builtinMcp) : undefined];
+    notifyCommand(ctx, summary.filter(Boolean).join("\n"), "info");
     return;
   }
   const server = manager.getServer(serverName);
@@ -379,5 +408,17 @@ export function registerCommands(pi: ExtensionAPI, deps: RegisterCommandsDeps): 
     description: "List MCP resources. Usage: /mcp:resources [server] [uri] to read one resource.",
     handler: (args, ctx) => handleMcpResources(args, ctx, deps),
     getArgumentCompletions: (prefix) => serverNameCompletions(prefix, manager.getAllServers()),
+  });
+
+  const { builtinMcp } = deps;
+  if (!builtinMcp) return;
+  // ── 8. /mcp:builtin — turn Pi's own MCP extension off or back on ─────────
+  pi.registerCommand("mcp:builtin", {
+    description: "Turn Pi's built-in MCP on or off in global settings. Usage: /mcp:builtin <enable|disable>",
+    handler: (args, ctx) => handleMcpBuiltin(args, ctx, builtinMcp),
+    getArgumentCompletions: (prefix) =>
+      ["enable", "disable"]
+        .filter((action) => action.startsWith(prefix.trim()))
+        .map((action) => ({ value: action, label: action })),
   });
 }

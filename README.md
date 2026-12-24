@@ -44,7 +44,7 @@ Pi 1.x ships a built-in MCP extension (`builtin:mcp`). `pi-mcp-extension` is a d
    pi install npm:pi-mcp-extension
    ```
 
-2. **(Pi 1.x) Disable `builtin:mcp`** to silence Pi's duplicate `/mcp` startup warning — either run `pi config` and uncheck `mcp` under **Built-in extensions**, or add `"-builtin:mcp"` to `~/.pi/agent/settings.json`:
+2. **(Pi 1.x) Disable `builtin:mcp`** to silence Pi's duplicate `/mcp` startup warning. After `pi install`, the extension offers this at each interactive launch until you answer, and your `settings.json` changes only if you accept. You can also run `/mcp:builtin disable`, run `pi config` and uncheck `mcp` under **Built-in extensions**, or add `"-builtin:mcp"` to `~/.pi/agent/settings.json`:
    ```jsonc
    {
      "extensions": ["-builtin:mcp"]
@@ -107,6 +107,7 @@ For all fields, Pi 1.x aliases, partial project overrides, and full examples, se
 | `/mcp:stop <name>` | Stop a server (or cancel pending connect/auth) and deactivate its tools |
 | `/mcp:auth <name> [--reset]` | Authenticate an OAuth server (`--reset` clears cached tokens and DCR `client_id`) |
 | `/mcp:resources [<name> [<uri>]]` | List or preview MCP resources and URI templates |
+| `/mcp:builtin <enable\|disable>` | (Pi 1.x) Turn Pi's `builtin:mcp` on or off; run `enable` before uninstalling |
 
 ### Agent Tools
 

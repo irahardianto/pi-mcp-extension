@@ -8,7 +8,8 @@ The table names the supported line as `major.minor.x`, so it stays accurate acro
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 1.16.x  | :white_check_mark: |
+| 1.17.x  | :white_check_mark: |
+| 1.16.x  | :x:                |
 | 1.15.x  | :x:                |
 | 1.14.x  | :x:                |
 | 1.13.x  | :x:                |

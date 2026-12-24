@@ -15,6 +15,12 @@ Server-name arguments provide tab autocomplete from configured MCP servers. `/mc
 | `/mcp:resources` | Show resource and template counts for every connected server. |
 | `/mcp:resources <name>` | List one server's resources (`uri`, description, MIME type) and URI templates, capped at 50 rows plus an "and N more" line. |
 | `/mcp:resources <name> <uri>` | Read one resource (template URIs filled in) and preview its text or image summary in a notification. |
+| `/mcp:builtin disable` | (Pi 1.x) Add `"-builtin:mcp"` to `extensions` in the global `settings.json`, which silences Pi's startup warning unless a trusted project's settings add `"+builtin:mcp"`. Run `/reload` to apply. |
+| `/mcp:builtin enable` | (Pi 1.x) Replace that entry with `"+builtin:mcp"`, for example before uninstalling this extension. |
+
+### Pi's built-in MCP
+
+When this extension is installed globally and `extensions` in the global `settings.json` has no `builtin:mcp` entry and no `!` glob, each launch with a UI (TUI or RPC) asks whether to disable Pi's built-in MCP. OAuth prompts come first: if one is waiting or arrives, the question is left for the next launch. It never asks in print or JSON mode, for one-run `pi -e` installs, or for project installs. `settings.json` changes only if you accept. "Keep as-is" is remembered in `<agentDir>/pi-mcp-builtin-prompt-dismissed`. While the global setting is undecided, `/mcp` ends with a one-line hint.
 
 ## Agent Tools
 
