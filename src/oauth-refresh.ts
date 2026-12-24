@@ -13,6 +13,7 @@
 import {
   auth,
   extractWWWAuthenticateParams,
+  UnauthorizedError,
   type OAuthClientProvider,
 } from "@modelcontextprotocol/sdk/client/auth.js";
 import { canonicalServerUrl } from "./oauth-policy.js";
@@ -123,7 +124,7 @@ function isReplayableRequest(
   if (typeof Request !== "undefined" && input instanceof Request && input.body !== null) {
     return false;
   }
-  return init?.body === undefined || typeof init.body === "string";
+  return init?.body == null || typeof init.body === "string";
 }
 
 function extractRequestSignal(
@@ -221,6 +222,43 @@ interface CoordinatedRefreshParams {
   startRefresh: (sentBearer: string, response: Response) => Promise<string | undefined>;
 }
 
+type ExistingAttemptOutcome =
+  | { kind: "done"; token: string | undefined }
+  | { kind: "retry-next-round" };
+
+async function joinExistingAttempt(
+  existing: OAuthRefreshAttempt,
+  sentBearer: string,
+  signal: AbortSignal | null | undefined,
+  authProvider: OAuthClientProvider,
+): Promise<ExistingAttemptOutcome> {
+  let awaited: string | undefined;
+  try {
+    awaited = await awaitWithAbort(existing.promise, signal);
+  } catch (err) {
+    // WHY: Propagate our own abort or a failure for our exact Bearer generation.
+    // If an older token generation's refresh failed, loop once so this caller can
+    // inspect disk or refresh its own token generation instead.
+    if (signal?.aborted || existing.baseToken === sentBearer) {
+      throw err;
+    }
+    return { kind: "retry-next-round" };
+  }
+  if (awaited && awaited !== sentBearer) {
+    // WHY: Read through this transport's own provider so `_lastReadTokens` tracks
+    // the rotated token's granted scope for any subsequent 403 step-up challenge,
+    // while falling back to `awaited` if the writer only cached rotated tokens in memory.
+    const providerToken = (await authProvider.tokens())?.access_token;
+    return {
+      kind: "done",
+      token: providerToken && providerToken !== sentBearer ? providerToken : awaited,
+    };
+  }
+  return existing.baseToken === sentBearer
+    ? { kind: "done", token: awaited }
+    : { kind: "retry-next-round" };
+}
+
 async function resolveRefreshedAccessToken(
   params: CoordinatedRefreshParams,
 ): Promise<string | undefined> {
@@ -240,16 +278,9 @@ async function resolveRefreshedAccessToken(
       void attempt.promise.then(clear, clear);
       return awaitWithAbort(attempt.promise, signal);
     }
-    const awaited = await awaitWithAbort(existing.promise, signal);
-    if (awaited && awaited !== sentBearer) {
-      // WHY: Read through this transport's own provider so `_lastReadTokens` tracks
-      // the rotated token's granted scope for any subsequent 403 step-up challenge,
-      // while falling back to `awaited` if the writer only cached rotated tokens in memory.
-      const providerToken = (await authProvider.tokens())?.access_token;
-      return providerToken && providerToken !== sentBearer ? providerToken : awaited;
-    }
-    if (existing.baseToken === sentBearer) {
-      return awaited;
+    const outcome = await joinExistingAttempt(existing, sentBearer, signal, authProvider);
+    if (outcome.kind === "done") {
+      return outcome.token;
     }
   }
   const latest = (await authProvider.tokens())?.access_token;
@@ -323,7 +354,16 @@ async function handleUnauthorizedResponse(params: HandleUnauthorizedParams): Pro
   if (!nextToken) return response;
   await cancelResponseBody(response);
   const retried = buildRetriedRequest(input, init, nextToken);
-  return baseFetch(retried.input, retried.init);
+  const retriedResponse = await baseFetch(retried.input, retried.init);
+  if (retriedResponse.status === 401) {
+    // WHY: We already refreshed (or adopted a rotated token) and retried this request once.
+    // Returning HTTP 401 to the SDK transport would trigger the SDK's own `auth()` retry
+    // (a 3x refresh storm on Streamable HTTP POST, and an infinite loop on Streamable HTTP
+    // `_startOrAuthSse` GET and SSE GET/POST which lack `_hasCompletedAuthFlow` guards).
+    await cancelResponseBody(retriedResponse);
+    throw new UnauthorizedError("Server returned 401 after OAuth token refresh");
+  }
+  return retriedResponse;
 }
 
 /**

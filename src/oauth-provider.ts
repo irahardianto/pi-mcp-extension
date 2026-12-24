@@ -299,7 +299,10 @@ export class McpOAuthProvider implements OAuthClientProvider {
   async tokens(): Promise<OAuthTokens | undefined> {
     const storedTokens =
       this._cachedTokens ?? (await loadState(this.serverName, this.storageDir, this.serverUrl)).tokens;
-    if (!storedTokens) return undefined;
+    if (!storedTokens) {
+      this._unobservedSilentSave = false;
+      return undefined;
+    }
     this._lastReadTokens = storedTokens;
     this._unobservedSilentSave = false;
 
@@ -361,10 +364,11 @@ export class McpOAuthProvider implements OAuthClientProvider {
       );
       state.tokens = tokensToSave;
       await saveState(this.serverName, state, this.storageDir, this.isCancelled);
+      const rotated = isPeerRotatedTokens(tokensToSave, this._lastReadTokens);
       this._cachedTokens = undefined;
       this._lastReadTokens = tokensToSave;
       this._reloadedPeerTokens = false;
-      this._unobservedSilentSave = true;
+      this._unobservedSilentSave = rotated;
       reportDiagnostic({
         level: "info",
         event: "oauth.refresh",
@@ -379,10 +383,11 @@ export class McpOAuthProvider implements OAuthClientProvider {
         storedTokens,
         firstNonEmptyScope(this._cachedTokens?.scope, this._lastReadTokens?.scope),
       );
+      const rotated = isPeerRotatedTokens(tokensToCache, this._lastReadTokens);
       this._cachedTokens = tokensToCache;
       this._lastReadTokens = tokensToCache;
       this._reloadedPeerTokens = false;
-      this._unobservedSilentSave = true;
+      this._unobservedSilentSave = rotated;
       if (!(err instanceof AuthLockError)) {
         const { kind, message } = describeError(err);
         reportDiagnostic({
@@ -549,8 +554,9 @@ export class McpOAuthProvider implements OAuthClientProvider {
     // WHY: A concurrent caller on this same provider rotated tokens via
     // _saveTokensSilent() and no caller has read them via tokens() yet, so this
     // invalidation belongs to an older pre-rotation refresh_token and must not
-    // wipe the newly persisted or cached credentials.
-    this._unobservedSilentSave = false;
+    // wipe the newly persisted or cached credentials. Keep `_unobservedSilentSave`
+    // armed until `tokens()` observes the rotated pair so multiple stale callers
+    // arriving before `tokens()` cannot wipe them either.
     this._reloadedPeerTokens = true;
     reportDiagnostic({
       level: "info",
