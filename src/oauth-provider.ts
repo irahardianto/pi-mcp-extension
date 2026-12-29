@@ -26,6 +26,7 @@ import {
   buildNewSilentStoredClientInfo,
   buildOAuthClientMetadata,
   buildStaticClientInformation,
+  decideLockedTokenInvalidation,
   DEFAULT_CALLBACK_PORT,
   DEFAULT_REDIRECT_URL,
   hasRedirectUriMismatch,
@@ -64,6 +65,8 @@ export interface McpOAuthProviderOptions {
   onAuthRequired?: ((url: URL) => void | Promise<void>) | undefined;
   isCancelled?: (() => boolean) | undefined;
   assertLockHeld?: (() => Promise<void>) | undefined;
+  /** Override for persisted-state reads (for deterministic concurrency tests). */
+  loadStateFn?: typeof loadState | undefined;
 }
 
 // ─── OAuthClientProvider Implementation ────────────────────────────────────────
@@ -85,6 +88,7 @@ export class McpOAuthProvider implements OAuthClientProvider {
   private readonly _onAuthRequired: ((url: URL) => void | Promise<void>) | undefined;
   private readonly isCancelled: () => boolean;
   private readonly assertLockHeld: (() => Promise<void>) | undefined;
+  private readonly _loadState: typeof loadState;
 
   private _oauthState: string | undefined;
   private _codeVerifier: string | undefined;
@@ -92,6 +96,8 @@ export class McpOAuthProvider implements OAuthClientProvider {
   private _lastReadTokens: StoredTokens | undefined;
   private _fallbackTokenScope: string | undefined;
   private _reloadedPeerTokens = false;
+  private _unobservedSilentSave = false;
+  private _tokenEpoch = 0;
   private _storedRedirectUris: string[] | null | undefined;
 
   constructor(options: McpOAuthProviderOptions) {
@@ -104,6 +110,7 @@ export class McpOAuthProvider implements OAuthClientProvider {
     this._onAuthRequired = options.onAuthRequired;
     this.isCancelled = options.isCancelled ?? (() => false);
     this.assertLockHeld = options.assertLockHeld;
+    this._loadState = options.loadStateFn ?? loadState;
   }
 
   private get silent(): boolean {
@@ -294,11 +301,41 @@ export class McpOAuthProvider implements OAuthClientProvider {
 
   // --- tokens ---
 
+  private _reconcileRacedTokenRead(
+    storedTokens: StoredTokens | undefined,
+  ): OAuthTokens | undefined {
+    // WHY: A concurrent save, peer reload, or invalidation mutated token state while
+    // `loadState()` was in flight. Never let a stale pre-rotation disk read overwrite
+    // `_lastReadTokens` or disarm `_unobservedSilentSave`; only disarm if this read
+    // actually observed the current post-mutation token pair.
+    if (
+      storedTokens &&
+      this._lastReadTokens &&
+      !isPeerRotatedTokens(storedTokens, this._lastReadTokens)
+    ) {
+      this._unobservedSilentSave = false;
+    }
+    return storedTokens ? toOAuthTokens(storedTokens) : undefined;
+  }
+
   async tokens(): Promise<OAuthTokens | undefined> {
-    const storedTokens =
-      this._cachedTokens ?? (await loadState(this.serverName, this.storageDir, this.serverUrl)).tokens;
-    if (!storedTokens) return undefined;
+    if (this._cachedTokens) {
+      const cached = this._cachedTokens;
+      this._lastReadTokens = cached;
+      this._unobservedSilentSave = false;
+      return toOAuthTokens(cached);
+    }
+    const readEpoch = this._tokenEpoch;
+    const storedTokens = (await this._loadState(this.serverName, this.storageDir, this.serverUrl)).tokens;
+    if (this._tokenEpoch !== readEpoch) {
+      return this._reconcileRacedTokenRead(storedTokens);
+    }
+    if (!storedTokens) {
+      this._unobservedSilentSave = false;
+      return undefined;
+    }
     this._lastReadTokens = storedTokens;
+    this._unobservedSilentSave = false;
 
     // Always return stored tokens — even if expired.
     // The SDK's auth() function checks tokens?.refresh_token and attempts
@@ -358,9 +395,12 @@ export class McpOAuthProvider implements OAuthClientProvider {
       );
       state.tokens = tokensToSave;
       await saveState(this.serverName, state, this.storageDir, this.isCancelled);
+      const rotated = isPeerRotatedTokens(tokensToSave, this._lastReadTokens);
       this._cachedTokens = undefined;
       this._lastReadTokens = tokensToSave;
       this._reloadedPeerTokens = false;
+      this._unobservedSilentSave = rotated;
+      this._tokenEpoch += 1;
       reportDiagnostic({
         level: "info",
         event: "oauth.refresh",
@@ -375,9 +415,12 @@ export class McpOAuthProvider implements OAuthClientProvider {
         storedTokens,
         firstNonEmptyScope(this._cachedTokens?.scope, this._lastReadTokens?.scope),
       );
+      const rotated = isPeerRotatedTokens(tokensToCache, this._lastReadTokens);
       this._cachedTokens = tokensToCache;
       this._lastReadTokens = tokensToCache;
       this._reloadedPeerTokens = false;
+      this._unobservedSilentSave = rotated;
+      this._tokenEpoch += 1;
       if (!(err instanceof AuthLockError)) {
         const { kind, message } = describeError(err);
         reportDiagnostic({
@@ -402,6 +445,8 @@ export class McpOAuthProvider implements OAuthClientProvider {
     this._cachedTokens = undefined;
     this._lastReadTokens = tokensToSave;
     this._reloadedPeerTokens = false;
+    this._unobservedSilentSave = false;
+    this._tokenEpoch += 1;
     reportDiagnostic({
       level: "info",
       event: "oauth.tokens_saved",
@@ -505,6 +550,7 @@ export class McpOAuthProvider implements OAuthClientProvider {
     }
     if (scope === "all" || scope === "tokens") {
       this._cachedTokens = undefined;
+      this._tokenEpoch += 1;
     }
     if (scope === "all" || scope === "verifier") {
       this._codeVerifier = undefined;
@@ -514,23 +560,22 @@ export class McpOAuthProvider implements OAuthClientProvider {
 
   private async _readDiskStateForPeerReload(): Promise<StoredState | undefined> {
     try {
-      return await loadState(this.serverName, this.storageDir, this.serverUrl);
+      return await this._loadState(this.serverName, this.storageDir, this.serverUrl);
     } catch {
       // WHY: If disk state is unreadable, fall through to invalidation and AuthRequiredError.
       return undefined;
     }
   }
 
-  private async _tryReloadPeerRotatedTokens(): Promise<boolean> {
-    if (this._reloadedPeerTokens) return false;
-    const diskTokens = (await this._readDiskStateForPeerReload())?.tokens;
-    if (!isPeerRotatedTokens(diskTokens, this._lastReadTokens)) return false;
+  private _adoptPeerRotatedTokens(diskTokens: StoredTokens): void {
     // WHY: Another Pi process rotated the single-use refresh token on disk while
     // our refresh request was in flight. Reload the peer's tokens instead of deleting
     // them or throwing AuthRequiredError so the SDK's auth() retry succeeds.
     this._cachedTokens = diskTokens;
     this._lastReadTokens = diskTokens;
     this._reloadedPeerTokens = true;
+    this._unobservedSilentSave = false;
+    this._tokenEpoch += 1;
     reportDiagnostic({
       level: "info",
       event: "oauth.refresh",
@@ -538,35 +583,145 @@ export class McpOAuthProvider implements OAuthClientProvider {
       message: `Reloaded OAuth tokens rotated by another Pi process for "${this.serverName}"`,
       fields: { outcome: "peer_reloaded", peerReloaded: true },
     });
+  }
+
+  private _tryPreserveUnobservedSilentSave(): boolean {
+    if (!this._unobservedSilentSave || !this._lastReadTokens) return false;
+    // WHY: A concurrent caller on this same provider rotated tokens via
+    // _saveTokensSilent() and no caller has read them via tokens() yet, so this
+    // invalidation belongs to an older pre-rotation refresh_token and must not
+    // wipe the newly persisted or cached credentials. Keep `_unobservedSilentSave`
+    // armed until `tokens()` observes the rotated pair so multiple stale callers
+    // arriving before `tokens()` cannot wipe them either.
+    this._reloadedPeerTokens = true;
+    reportDiagnostic({
+      level: "info",
+      event: "oauth.refresh",
+      server: this.serverName,
+      message: `Preserved recently rotated OAuth tokens for "${this.serverName}" during concurrent invalidation`,
+      fields: { outcome: "peer_reloaded", peerReloaded: true },
+    });
     return true;
   }
 
-  private async _removeCredentialsFromDisk(scope: InvalidationScope): Promise<void> {
+  private _resolveConcurrentCachedRotation(
+    baselineTokens: StoredTokens | undefined,
+    allowPeerReload: boolean,
+  ): "preserve" | "keep-and-fail" | "none" {
+    if (this._tryPreserveUnobservedSilentSave()) {
+      return "preserve";
+    }
+    if (!isPeerRotatedTokens(this._cachedTokens, baselineTokens)) {
+      return "none";
+    }
+    if (allowPeerReload) {
+      this._reloadedPeerTokens = true;
+      return "preserve";
+    }
+    return "keep-and-fail";
+  }
+
+  private async _tryReloadPeerRotatedTokens(
+    baselineTokens: StoredTokens | undefined,
+    startEpoch: number,
+    allowPeerReload: boolean,
+  ): Promise<"reloaded" | "keep-and-fail" | "none"> {
+    if (!allowPeerReload) return "none";
+    const diskTokens = (await this._readDiskStateForPeerReload())?.tokens;
+    if (this._tokenEpoch !== startEpoch) {
+      // WHY: A concurrent save, peer reload, or invalidation mutated token state
+      // while our unlocked disk read was in flight. Never adopt a stale pre-mutation
+      // disk snapshot as peer-rotated tokens; preserve an unobserved same-provider
+      // save or newer cached tokens if one landed in the meantime.
+      const concurrent = this._resolveConcurrentCachedRotation(baselineTokens, allowPeerReload);
+      return concurrent === "preserve" ? "reloaded" : concurrent;
+    }
+    if (!isPeerRotatedTokens(diskTokens, baselineTokens)) return "none";
+    this._adoptPeerRotatedTokens(diskTokens);
+    return "reloaded";
+  }
+
+  private _resolveLockedTokenInvalidation(
+    diskTokens: StoredTokens | undefined,
+    baselineTokens: StoredTokens | undefined,
+    allowPeerReload: boolean,
+  ): "retry" | "keep-and-fail" | "delete" {
+    const concurrent = this._resolveConcurrentCachedRotation(baselineTokens, allowPeerReload);
+    if (concurrent === "preserve") return "retry";
+    if (concurrent === "keep-and-fail") return "keep-and-fail";
+    // WHY: Re-check disk rotation under the auth lock to close the TOCTOU window
+    // where a peer wrote rotated tokens after our unlocked read and before we
+    // acquired the lock — never wipe a peer's newer tokens from disk.
+    const decision = decideLockedTokenInvalidation(diskTokens, baselineTokens, allowPeerReload);
+    if (decision === "keep-and-retry" && diskTokens) {
+      this._adoptPeerRotatedTokens(diskTokens);
+      return "retry";
+    }
+    return decision === "keep-and-fail" ? "keep-and-fail" : "delete";
+  }
+
+  private async _removeCredentialsFromDisk(
+    scope: InvalidationScope,
+    baselineTokens: StoredTokens | undefined,
+    allowPeerReload: boolean,
+  ): Promise<boolean> {
     let handle: AuthLockHandle | undefined;
     try {
       handle = await acquireAuthLock(this.serverName, this.storageDir);
       const state = await loadState(this.serverName, this.storageDir, this.serverUrl);
-      const changedDisk = this._applyInvalidation(state, scope);
-      if (!changedDisk) return;
-      stampStateServerUrl(state, this.serverUrl);
-      await saveState(this.serverName, state, this.storageDir, this.isCancelled);
+      if (scope === "tokens") {
+        const outcome = this._resolveLockedTokenInvalidation(
+          state.tokens,
+          baselineTokens,
+          allowPeerReload,
+        );
+        if (outcome !== "delete") return outcome === "retry";
+      }
+      this._reloadedPeerTokens = false;
+      if (this._applyInvalidation(state, scope)) {
+        stampStateServerUrl(state, this.serverUrl);
+        await saveState(this.serverName, state, this.storageDir, this.isCancelled);
+      }
     } catch {
       // WHY: Best-effort cleanup of rejected credentials on disk; if another process
       // holds the lock or disk is unavailable, still throw AuthRequiredError.
     } finally {
       await handle?.();
     }
+    return false;
   }
 
   private async _invalidateCredentialsSilent(scope: InvalidationScope): Promise<void> {
-    if (scope === "tokens" && (await this._tryReloadPeerRotatedTokens())) return;
-    this._cachedTokens = undefined;
-    this._reloadedPeerTokens = false;
+    const baselineTokens = this._lastReadTokens;
+    const allowPeerReload = !this._reloadedPeerTokens;
+    const startEpoch = this._tokenEpoch;
+    if (scope === "tokens") {
+      if (this._tryPreserveUnobservedSilentSave()) {
+        return;
+      }
+      const reloadOutcome = await this._tryReloadPeerRotatedTokens(
+        baselineTokens,
+        startEpoch,
+        allowPeerReload,
+      );
+      if (reloadOutcome === "reloaded") return;
+      if (reloadOutcome === "keep-and-fail") {
+        throw new AuthRequiredError(this.serverName);
+      }
+    }
+    if (scope !== "tokens" || !isPeerRotatedTokens(this._cachedTokens, baselineTokens)) {
+      this._cachedTokens = undefined;
+    }
+    this._unobservedSilentSave = false;
+    this._tokenEpoch += 1;
     if (scope === "verifier") {
+      this._reloadedPeerTokens = false;
       this._codeVerifier = undefined;
       throw new AuthRequiredError(this.serverName);
     }
-    await this._removeCredentialsFromDisk(scope);
+    if (await this._removeCredentialsFromDisk(scope, baselineTokens, allowPeerReload)) {
+      return;
+    }
     throw new AuthRequiredError(this.serverName);
   }
 

@@ -301,6 +301,26 @@ export function isPeerRotatedTokens(
   );
 }
 
+export type LockedTokenInvalidationDecision = "keep-and-retry" | "keep-and-fail" | "delete";
+
+/**
+ * Decide how `_removeCredentialsFromDisk("tokens")` should handle the disk tokens
+ * observed under the auth lock compared to the tokens this provider had last read.
+ *
+ * - `"delete"`: disk still holds the rejected tokens (or no tokens) -> safe to delete.
+ * - `"keep-and-retry"`: a peer rotated tokens on disk and one-shot reload is still allowed.
+ * - `"keep-and-fail"`: a peer rotated tokens on disk after one-shot reload was already used ->
+ *   do not wipe the peer's newer tokens, but still throw `AuthRequiredError` to bound retries.
+ */
+export function decideLockedTokenInvalidation(
+  diskTokens: StoredTokens | undefined,
+  baselineTokens: StoredTokens | undefined,
+  allowPeerReload: boolean,
+): LockedTokenInvalidationDecision {
+  if (!isPeerRotatedTokens(diskTokens, baselineTokens)) return "delete";
+  return allowPeerReload ? "keep-and-retry" : "keep-and-fail";
+}
+
 export function toOAuthTokens(storedTokens: StoredTokens): OAuthTokens {
   // Build OAuthTokens — only include defined fields
   const tokens: Record<string, unknown> = {

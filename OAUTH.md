@@ -11,7 +11,7 @@ The extension implements a complete OAuth flow with:
 3. **Dynamic Client Registration** - RFC 7591 support for servers that allow it
 4. **PKCE (S256)** - Mandatory for security
 5. **CSRF Protection** - State parameter validation
-6. **Automatic Token Refresh** - Handled by the MCP SDK
+6. **Automatic Token Refresh** - Single-flight silent refresh (`src/oauth-refresh.ts`) coordinated with the MCP SDK so concurrent `401` requests share one `POST /token` rotation
 
 ## Usage
 
@@ -117,7 +117,7 @@ Tokens are stored per-server in `~/.pi/agent/mcp-auth/<hash>.json` (or `<agent d
 
 To discard stored tokens and client registration, run `/mcp:auth deepsource --reset` in an interactive Pi session. The old `/mcp:auth deepsource` reset behavior has changed: like `mcp_connect` and `/mcp:start`, `/mcp:auth <name>` now reuses stored credentials and the cached Dynamic Client Registration (`clientInfo.client_id`), requesting browser authorization only if needed. Use `--reset` whenever you need to discard the cached `client_id` and re-run Dynamic Client Registration (for example, if a provider expires or revokes a previously registered client).
 
-Interactive flows for different servers run one at a time in each Pi process, and a per-server lock (`~/.pi/agent/mcp-auth/<hash>.json.lock`, or `<agent dir>/mcp-auth/<hash>.json.lock` when `$PI_CODING_AGENT_DIR` is set) prevents simultaneous interactive flows in different Pi processes. Each lock records the holder's PID, hostname, and a unique nonce, and refreshes its file `mtime` every 30 seconds while authorization is pending. Stale locks from a crashed or `SIGKILL`ed Pi process on the same host are reclaimed automatically as soon as the dead PID is detected, and locks whose heartbeat is older than 90 seconds are reclaimed automatically across hosts (covering PID reuse and shared filesystems). Note that if a machine sleeps or is suspended for more than 90 seconds while browser authorization is waiting, another Pi process may treat the lock as stale and reclaim it; the original flow verifies its lock nonce before writing credentials and aborts with a retry error if the lock was lost. Independent processes can still attempt silent token refresh at the same time (persisting rotated tokens even while an interactive lock is held, with an in-memory fallback if disk writes fail), and PKCE verifiers remain in memory per flow.
+Interactive flows for different servers run one at a time in each Pi process, and a per-server lock (`~/.pi/agent/mcp-auth/<hash>.json.lock`, or `<agent dir>/mcp-auth/<hash>.json.lock` when `$PI_CODING_AGENT_DIR` is set) prevents simultaneous interactive flows in different Pi processes. Each lock records the holder's PID, hostname, and a unique nonce, and refreshes its file `mtime` every 30 seconds while authorization is pending. Stale locks from a crashed or `SIGKILL`ed Pi process on the same host are reclaimed automatically as soon as the dead PID is detected, and locks whose heartbeat is older than 90 seconds are reclaimed automatically across hosts (covering PID reuse and shared filesystems). Note that if a machine sleeps or is suspended for more than 90 seconds while browser authorization is waiting, another Pi process may treat the lock as stale and reclaim it; the original flow verifies its lock nonce before writing credentials and aborts with a retry error if the lock was lost. Within a single Pi process, concurrent `401` responses share one single-flight silent refresh (`src/oauth-refresh.ts`) so single-use rotating refresh tokens are consumed at most once across concurrent `GET`/`POST` requests and overlapping transports. Across independent Pi processes, silent token refresh still runs independently (falling back to in-memory rotated tokens when an interactive lock is held) and re-checks disk rotation under the auth lock before invalidating tokens so a stale process never wipes a peer's newer rotated tokens; PKCE verifiers remain in memory per flow.
 
 Server names can contain spaces. For example, `/mcp:auth team server --reset` resets `team server`. An exact configured name takes precedence over the reset suffix. To reset a server named `release --reset`, use `/mcp:auth release --reset --reset`.
 
@@ -138,15 +138,17 @@ Server names can contain spaces. For example, `/mcp:auth team server --reset` re
 
 The manual `/mcp:auth` flow accepts only HTTP redirect URLs using `localhost`, `127.0.0.1`, or `::1`, with the exact path `/callback`. A configured `auth.redirectUrl` must include an explicit non-80 port (e.g. `http://127.0.0.1:19876/callback`), and that local port must be available because OAuth providers require an exact redirect URI match.
 
-### OAuth Provider
+### OAuth Provider & Single-Flight Refresh
 
-- **Files**: `src/oauth-provider.ts`, `src/oauth-policy.ts`, `src/oauth-state-store.ts`, `src/oauth-status.ts`, `src/auth-lock.ts`, `src/auth-lock-policy.ts`
-- **Implements**: `OAuthClientProvider` from MCP SDK
-- **Key Methods**:
+- **Files**: `src/oauth-provider.ts`, `src/oauth-policy.ts`, `src/oauth-refresh.ts`, `src/oauth-state-store.ts`, `src/oauth-status.ts`, `src/auth-lock.ts`, `src/auth-lock-policy.ts`
+- **Implements**: `OAuthClientProvider` from MCP SDK plus a transport-level single-flight `401` refresh wrapper (`createOAuthRefreshFetch` / `createOAuthRefreshCoordinator`)
+- **Key Features**:
   - `redirectUrl` - Returns the callback server URL
   - `clientMetadata` - Includes `redirect_uris` for DCR
   - `redirectToAuthorization` - Opens browser via callback
   - Origin- and issuer-bound token persistence to disk
+  - Single-flight `401` refresh serialization across concurrent HTTP `GET`/`POST` requests and overlapping transports (retrying once with rotated tokens and bridging SSE `GET` failures cleanly without duplicate `POST /token` calls)
+  - Lock-guarded token invalidation (`decideLockedTokenInvalidation`) and `_tokenEpoch`-guarded token reads so stale concurrent invalidations never wipe newly rotated tokens
 
 ### Auth Flow
 
@@ -187,7 +189,7 @@ When `redirectUrl` is omitted, the callback server scans forward from port `1987
 
 ### Token refresh failed
 
-Tokens are automatically refreshed by the MCP SDK. If refresh fails, use `mcp_connect` or `/mcp:auth <name>` in an interactive Pi session. Use `--reset` only if stored credentials must be discarded.
+Concurrent `401` responses are automatically serialized into a single silent refresh via `src/oauth-refresh.ts` and the MCP SDK. If refresh fails (for example, when a refresh token is expired or revoked), use `mcp_connect` or `/mcp:auth <name>` in an interactive Pi session. Use `--reset` only if stored credentials must be discarded.
 
 ### `"Unrecognized client_id"` or `"invalid_client"` in the browser
 
