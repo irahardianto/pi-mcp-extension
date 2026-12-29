@@ -589,14 +589,18 @@ flowchart TD
         R4 -->|yes| R6
     end
 
-    subgraph RefreshPath["Single-use refresh — invalidateCredentials(tokens)"]
-        T1["Refresh rejected → reload hash.json once"]
+    subgraph RefreshPath["Single-use refresh — createOAuthRefreshFetch and invalidateCredentials(tokens)"]
+        T0["Concurrent 401s with expired Bearer<br/>share one single-flight POST /token<br/>(src/oauth-refresh.ts) and retry once"]
+        T1["Refresh rejected → preserve unobserved<br/>same-provider save or reload hash.json once"]
         T2{"Peer process already<br/>rotated tokens on disk?"}
         T3["Adopt peer tokens in memory<br/>instead of deleting"]
-        T4["Clear stored tokens under lock<br/>and raise AuthRequiredError"]
+        T4["Acquire lock, re-check rotation<br/>(decideLockedTokenInvalidation)"]
+        T5["Keep peer tokens or clear stale<br/>tokens, then raise AuthRequiredError"]
+        T0 --> T1
         T1 --> T2
         T2 -->|yes| T3
         T2 -->|no| T4
+        T4 --> T5
     end
 ```
 
@@ -622,9 +626,24 @@ Behavior:
   is on the same host and its PID is dead. Reclamation renames the candidate aside,
   verifies the nonce, then deletes it or restores a contender's fresh lock. A held lock
   that is lost mid-flow aborts the authorization with a retry error.
-- **Refresh tokens are single-use.** Before invalidating tokens, the silent path reloads
-  them from disk once: if a peer process already rotated them, it adopts the peer's
-  tokens instead of deleting them. Interactive writes are coordinated through the lock.
+- **Refresh tokens are single-use.** Within a Pi process, HTTP transports wrap resource
+  fetches in `createOAuthRefreshFetch()` (`src/oauth-refresh.ts`), backed by a shared
+  `OAuthRefreshCoordinator` keyed by `<statePath>\0<canonicalServerUrl>`. Concurrent
+  `401` responses carrying an expired Bearer token (e.g. Streamable HTTP's background
+  `GET /mcp` SSE probe racing with `POST /mcp`, parallel `POST` calls, or overlapping
+  transports) join a single `POST /token` refresh and retry once with the rotated token
+  without tripping the SDK's `_hasCompletedAuthFlow` circuit breaker or looping on a
+  post-refresh `401`. Already-aborted `AbortSignal` callers reject immediately without
+  launching a refresh, and SSE `GET` failures bridge directly to `createSseTransport()`
+  via `onGetFailure` so `EventSource` stops cleanly without reconnecting or invoking a
+  duplicate `SSEClientTransport._authThenStart()` `POST /token`. In `McpOAuthProvider`,
+  a silent `invalidateCredentials("tokens")` preserves an unobserved same-provider silent
+  save (guarded by a monotonic `_tokenEpoch` so an overlapping `tokens()` read cannot
+  regress `_lastReadTokens` or disarm the guard), reloads peer-rotated tokens from disk
+  once, and re-checks disk rotation under the auth lock via
+  `decideLockedTokenInvalidation()` (`src/oauth-policy.ts`) so a stale invalidation
+  never wipes a peer process's newer tokens even after the one-shot reload is exhausted.
+  Interactive writes are coordinated through the lock.
 
 ---
 

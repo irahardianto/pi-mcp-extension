@@ -17,6 +17,8 @@ import {
   type OAuthClientProvider,
 } from "@modelcontextprotocol/sdk/client/auth.js";
 import { canonicalServerUrl } from "./oauth-policy.js";
+import { describeError } from "./debug-log-format.js";
+import { reportDiagnostic } from "./debug-log.js";
 
 export interface OAuthRefreshAttempt {
   readonly baseToken: string;
@@ -44,11 +46,15 @@ export interface OAuthRefreshFetchOptions {
   /** Key within `coordinator` (defaults to canonical `serverUrl`). */
   coordinatorKey?: string | undefined;
   /**
-   * When true, a failed refresh on an HTTP `GET` request returns the original
-   * `401` response instead of throwing so `EventSource` closes with `code: 401`
-   * and `SSEClientTransport._authThenStart()` rejects cleanly with `AuthRequiredError`.
+   * Optional hook invoked when a `GET` request fails refresh or still receives
+   * HTTP `401` after refreshing (used by SSE `EventSource`, which otherwise
+   * flattens thrown `fetch` errors into `SseError` and schedules a reconnect
+   * timer, or — if returned the original `401` — triggers
+   * `SSEClientTransport._authThenStart()` for a duplicate uncoordinated `auth()`).
+   * When supplied, this wrapper reports the exact error via `onGetFailure(error)`
+   * and rejects with an `AbortError` so `EventSource` stops silently.
    */
-  return401OnGetFailure?: boolean | undefined;
+  onGetFailure?: ((error: unknown) => void) | undefined;
   /** Override for SDK `auth()` (for deterministic tests). */
   runAuth?: typeof auth | undefined;
 }
@@ -138,6 +144,12 @@ function extractRequestSignal(
 
 function toAbortError(signal: AbortSignal): unknown {
   return signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+}
+
+function throwIfAborted(signal: AbortSignal | null | undefined): void {
+  if (signal?.aborted) {
+    throw toAbortError(signal);
+  }
 }
 
 function awaitWithAbort<T>(
@@ -248,7 +260,10 @@ async function joinExistingAttempt(
     // WHY: Read through this transport's own provider so `_lastReadTokens` tracks
     // the rotated token's granted scope for any subsequent 403 step-up challenge,
     // while falling back to `awaited` if the writer only cached rotated tokens in memory.
-    const providerToken = (await authProvider.tokens())?.access_token;
+    const providerToken = (
+      await awaitWithAbort(Promise.resolve(authProvider.tokens()), signal)
+    )?.access_token;
+    throwIfAborted(signal);
     return {
       kind: "done",
       token: providerToken && providerToken !== sentBearer ? providerToken : awaited,
@@ -265,6 +280,9 @@ async function resolveRefreshedAccessToken(
   const { sentBearer, response, signal, coordinator, coordinatorKey, authProvider, startRefresh } =
     params;
   for (let round = 0; round < 2; round++) {
+    // WHY: Never start a background POST /token refresh or touch shared state for a
+    // request whose AbortSignal is already aborted.
+    throwIfAborted(signal);
     const existing = coordinator.get(coordinatorKey);
     if (!existing) {
       const attempt: OAuthRefreshAttempt = {
@@ -283,7 +301,10 @@ async function resolveRefreshedAccessToken(
       return outcome.token;
     }
   }
-  const latest = (await authProvider.tokens())?.access_token;
+  throwIfAborted(signal);
+  const latest = (await awaitWithAbort(Promise.resolve(authProvider.tokens()), signal))
+    ?.access_token;
+  throwIfAborted(signal);
   return latest && latest !== sentBearer ? latest : undefined;
 }
 
@@ -315,8 +336,41 @@ interface HandleUnauthorizedParams {
   coordinator: OAuthRefreshCoordinator;
   coordinatorKey: string;
   authProvider: OAuthClientProvider;
-  return401OnGetFailure: boolean;
+  onGetFailure: ((error: unknown) => void) | undefined;
   startRefresh: (sentBearer: string, response: Response) => Promise<string | undefined>;
+}
+
+async function failUnauthorizedResponse(
+  err: unknown,
+  responseToCancel: Response,
+  candidate: InterceptCandidate,
+  signal: AbortSignal | null | undefined,
+  onGetFailure: ((error: unknown) => void) | undefined,
+): Promise<never> {
+  await cancelResponseBody(responseToCancel);
+  if (onGetFailure && candidate.method === "GET" && !signal?.aborted) {
+    try {
+      onGetFailure(err);
+    } catch (hookErr) {
+      // WHY: Never allow a throwing onGetFailure/transport.onerror callback to bypass
+      // throwing AbortError into EventSource, which would otherwise arm its 3s
+      // reconnect timer and retry the failed GET stream in a loop.
+      const { kind, message } = describeError(hookErr);
+      reportDiagnostic({
+        level: "info",
+        event: "oauth.get_failure_handler_error",
+        message: `SSE OAuth failure handler threw: ${message}`,
+        fields: { kind },
+      });
+    }
+    // WHY: `EventSource.#onFetchError` ignores `AbortError` without firing `onerror`
+    // or arming its 3s `#reconnectTimer`, while `onGetFailure` delivers the exact error
+    // (`AuthRequiredError`, `UnauthorizedError`, `ServerError`, etc.) directly to
+    // `createSseTransport` without triggering `SSEClientTransport._authThenStart()`
+    // for a duplicate uncoordinated `POST /token`.
+    throw new DOMException("OAuth refresh failed for SSE stream", "AbortError");
+  }
+  throw err;
 }
 
 async function handleUnauthorizedResponse(params: HandleUnauthorizedParams): Promise<Response> {
@@ -329,7 +383,7 @@ async function handleUnauthorizedResponse(params: HandleUnauthorizedParams): Pro
     coordinator,
     coordinatorKey,
     authProvider,
-    return401OnGetFailure,
+    onGetFailure,
     startRefresh,
   } = params;
   const signal = extractRequestSignal(input, init);
@@ -345,14 +399,11 @@ async function handleUnauthorizedResponse(params: HandleUnauthorizedParams): Pro
       startRefresh,
     });
   } catch (err) {
-    if (return401OnGetFailure && candidate.method === "GET" && !signal?.aborted) {
-      return response;
-    }
-    await cancelResponseBody(response);
-    throw err;
+    await failUnauthorizedResponse(err, response, candidate, signal, onGetFailure);
   }
   if (!nextToken) return response;
   await cancelResponseBody(response);
+  throwIfAborted(signal);
   const retried = buildRetriedRequest(input, init, nextToken);
   const retriedResponse = await baseFetch(retried.input, retried.init);
   if (retriedResponse.status === 401) {
@@ -360,8 +411,13 @@ async function handleUnauthorizedResponse(params: HandleUnauthorizedParams): Pro
     // Returning HTTP 401 to the SDK transport would trigger the SDK's own `auth()` retry
     // (a 3x refresh storm on Streamable HTTP POST, and an infinite loop on Streamable HTTP
     // `_startOrAuthSse` GET and SSE GET/POST which lack `_hasCompletedAuthFlow` guards).
-    await cancelResponseBody(retriedResponse);
-    throw new UnauthorizedError("Server returned 401 after OAuth token refresh");
+    await failUnauthorizedResponse(
+      new UnauthorizedError("Server returned 401 after OAuth token refresh"),
+      retriedResponse,
+      candidate,
+      signal,
+      onGetFailure,
+    );
   }
   return retriedResponse;
 }
@@ -380,7 +436,7 @@ export function createOAuthRefreshFetch(options: OAuthRefreshFetchOptions): type
   const authFetch = options.authFetch ?? fetch;
   const coordinator = options.coordinator ?? createOAuthRefreshCoordinator();
   const coordinatorKey = options.coordinatorKey ?? canonicalUrl;
-  const return401OnGetFailure = options.return401OnGetFailure === true;
+  const onGetFailure = options.onGetFailure;
   const runAuth = options.runAuth ?? auth;
 
   const startRefresh = (sentBearer: string, response: Response) =>
@@ -407,7 +463,7 @@ export function createOAuthRefreshFetch(options: OAuthRefreshFetchOptions): type
       coordinator,
       coordinatorKey,
       authProvider: options.authProvider,
-      return401OnGetFailure,
+      onGetFailure,
       startRefresh,
     });
   };

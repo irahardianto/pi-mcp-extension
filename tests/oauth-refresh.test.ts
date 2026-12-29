@@ -13,6 +13,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { UnauthorizedError, type OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
 import type { OAuthTokens } from "@modelcontextprotocol/sdk/shared/auth.js";
 import { createTransport } from "../src/transport-factory.js";
+import { ServerManager } from "../src/server-manager.js";
 import { AuthRequiredError, McpOAuthProvider } from "../src/oauth-provider.js";
 import { decideLockedTokenInvalidation } from "../src/oauth-policy.js";
 import { isOAuthUnauthorizedError } from "../src/connect-policy.js";
@@ -24,7 +25,7 @@ import { getAuthStatus } from "../src/oauth-status.js";
 import { acquireAuthLock, statePath } from "../src/auth-lock.js";
 import type { ServerConfig } from "../src/config.js";
 import type { CapturedAuthChallenge } from "../src/auth-challenge.js";
-import type { StoredTokens } from "../src/oauth-state-store.js";
+import { loadState, type StoredTokens } from "../src/oauth-state-store.js";
 
 interface Deferred<T = void> {
   promise: Promise<T>;
@@ -68,6 +69,10 @@ interface RotatingRefreshServerOptions {
   refreshOmitsScope?: boolean;
   /** When true, all refresh_token requests return 400 invalid_grant. */
   revokeAllRefreshTokens?: boolean;
+  /** When set, POST /token returns this HTTP error status (e.g. 500) without invalidating tokens. */
+  failRefreshWithStatus?: number;
+  /** Optional OAuth error code for failRefreshWithStatus (default: "server_error"). */
+  failRefreshErrorCode?: string;
   /** When true, resource requests return 401 even for freshly refreshed access tokens. */
   rejectAllAccessTokens?: boolean;
   /** When true, Streamable HTTP GET /mcp returns 401 even for freshly refreshed access tokens. */
@@ -140,6 +145,16 @@ async function startRotatingRefreshServer(opts: RotatingRefreshServerOptions) {
         refreshTokensReceived.push(rt);
         await opts.onRefreshRequest?.(refreshTokensReceived.length, rt);
 
+        if (opts.failRefreshWithStatus !== undefined) {
+          res.writeHead(opts.failRefreshWithStatus, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: opts.failRefreshErrorCode ?? "server_error",
+              error_description: "upstream failure",
+            }),
+          );
+          return;
+        }
         const scope = validRefreshTokens.get(rt);
         if (opts.revokeAllRefreshTokens || scope === undefined) {
           res.writeHead(400, { "content-type": "application/json" });
@@ -323,6 +338,16 @@ async function startRotatingRefreshServer(opts: RotatingRefreshServerOptions) {
     requestCounts,
     customHeadersSeen,
     revokeAccessTokens: () => validAccessTokens.clear(),
+    revokeRefreshTokens: () => validRefreshTokens.clear(),
+    dropSseStreams: (retryMs?: number) => {
+      for (const client of sseClients) {
+        if (retryMs !== undefined) {
+          client.write(`retry: ${retryMs}\n\n`);
+        }
+        client.end();
+      }
+      sseClients.clear();
+    },
     setRejectAllAccessTokens: (flag: boolean) => {
       rejectAllAccessTokens = flag;
     },
@@ -897,6 +922,13 @@ describe("concurrent OAuth 401 refresh serialization & provider rotation safety"
         (err: unknown) => err instanceof AuthRequiredError,
       );
 
+      // A subsequent invalidation on Process B must STILL stay bounded (never re-enabling
+      // one-shot peer reload after keep-and-fail) and leave Peer A's tok-3/rt-3 untouched.
+      await assert.rejects(
+        () => processB.invalidateCredentials("tokens"),
+        (err: unknown) => err instanceof AuthRequiredError,
+      );
+
       const reader = new McpOAuthProvider({
         serverName: "srv",
         authConfig: { type: "oauth", clientId: "refresh-client" },
@@ -908,6 +940,192 @@ describe("concurrent OAuth 401 refresh serialization & provider rotation safety"
       assert.equal(onDisk?.access_token, "tok-3");
       assert.equal(onDisk?.refresh_token, "rt-3");
     } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("McpOAuthProvider.tokens() racing with _saveTokensSilent() (disk & AuthLockError cache paths) never regresses _lastReadTokens or disarms _unobservedSilentSave", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-mcp-oauth-tokens-save-race-"));
+    let unlock: Awaited<ReturnType<typeof acquireAuthLock>> | undefined;
+    try {
+      await seedOAuthState({
+        storageDir: dir,
+        serverName: "srv",
+        serverUrl: "https://example.com/mcp",
+        issuer: "https://auth.example.com",
+        scope: "read",
+      });
+
+      // 1. AuthLockError fallback path: tokens() starts loadState() -> _saveTokensSilent() caches tok-2/rt-2
+      //    -> stale loadState() resolves with tok-1/rt-1
+      {
+        const readGate = createDeferred<void>();
+        const readStarted = createDeferred<void>();
+        let gateNextRead = true;
+
+        const provider = new McpOAuthProvider({
+          serverName: "srv",
+          authConfig: { type: "oauth", clientId: "refresh-client" },
+          storageDir: dir,
+          serverUrl: "https://example.com/mcp",
+          mode: "silent",
+          loadStateFn: async (name, storageDir, url) => {
+            const snapshot = await loadState(name, storageDir, url);
+            if (gateNextRead) {
+              gateNextRead = false;
+              readStarted.resolve();
+              await readGate.promise;
+            }
+            return snapshot;
+          },
+        });
+
+        const racedRead = provider.tokens();
+        await readStarted.promise;
+
+        // Hold lock so saveTokens falls back to in-memory _cachedTokens
+        unlock = await acquireAuthLock("srv", dir);
+        await provider.saveTokens({
+          access_token: "tok-2",
+          refresh_token: "rt-2",
+          token_type: "Bearer",
+          scope: "read write",
+          issuer: "https://auth.example.com",
+        });
+
+        // Now release the stale pre-rotation read of tok-1/rt-1
+        readGate.resolve();
+        const staleRead = await racedRead;
+        assert.equal(staleRead?.access_token, "tok-1");
+
+        // _lastReadTokens (scope) must NOT regress to "read", and _unobservedSilentSave
+        // must remain armed so a stale invalidation preserves cached tok-2/rt-2!
+        assert.equal(provider.getLastTokenScope(), "read write");
+        await provider.invalidateCredentials("tokens");
+
+        const current = await provider.tokens();
+        assert.equal(current?.access_token, "tok-2");
+        assert.equal(current?.refresh_token, "rt-2");
+        assert.equal(provider.getLastTokenScope(), "read write");
+        await unlock();
+        unlock = undefined;
+      }
+
+      // 2. Normal disk-save path: stale tok-1 read keeps _unobservedSilentSave armed, while a
+      //    raced read that actually observes post-rotation tok-2 disarms it cleanly.
+      {
+        const staleGate = createDeferred<void>();
+        const staleStarted = createDeferred<void>();
+        let mode: "stale" | "fresh" | "pass" = "stale";
+        const freshGate = createDeferred<void>();
+        const freshStarted = createDeferred<void>();
+
+        const provider = new McpOAuthProvider({
+          serverName: "srv",
+          authConfig: { type: "oauth", clientId: "refresh-client" },
+          storageDir: dir,
+          serverUrl: "https://example.com/mcp",
+          mode: "silent",
+          loadStateFn: async (name, storageDir, url) => {
+            if (mode === "stale") {
+              mode = "pass";
+              const snapshot = await loadState(name, storageDir, url);
+              staleStarted.resolve();
+              await staleGate.promise;
+              return snapshot;
+            }
+            if (mode === "fresh") {
+              mode = "pass";
+              freshStarted.resolve();
+              await freshGate.promise;
+              return loadState(name, storageDir, url);
+            }
+            return loadState(name, storageDir, url);
+          },
+        });
+
+        const racedStale = provider.tokens();
+        await staleStarted.promise;
+        await provider.saveTokens({
+          access_token: "tok-2",
+          refresh_token: "rt-2",
+          token_type: "Bearer",
+          scope: "read write",
+          issuer: "https://auth.example.com",
+        });
+        staleGate.resolve();
+        assert.equal((await racedStale)?.access_token, "tok-1");
+        assert.equal(provider.getLastTokenScope(), "read write");
+
+        // Stale invalidation must still preserve tok-2 on disk
+        await provider.invalidateCredentials("tokens");
+        assert.equal((await getAuthStatus("srv", dir))?.hasTokens, true);
+
+        // Now race a tokens() call that starts BEFORE saveTokens(tok-3) but reads disk AFTER it
+        mode = "fresh";
+        const racedFresh = provider.tokens();
+        await freshStarted.promise;
+        await provider.saveTokens({
+          access_token: "tok-3",
+          refresh_token: "rt-3",
+          token_type: "Bearer",
+          scope: "read write",
+          issuer: "https://auth.example.com",
+        });
+        freshGate.resolve();
+        const observed = await racedFresh;
+        assert.equal(observed?.access_token, "tok-3");
+
+        // Because the caller actually observed tok-3, _unobservedSilentSave was disarmed
+        // and a subsequent genuine invalidation clears disk and throws AuthRequiredError.
+        await assert.rejects(
+          () => provider.invalidateCredentials("tokens"),
+          (err: unknown) => err instanceof AuthRequiredError,
+        );
+        assert.equal((await getAuthStatus("srv", dir))?.hasTokens, false);
+      }
+
+      // 3. Empty-disk raced read resolving with undefined after saveTokens(tok-4) must not disarm
+      {
+        const emptyGate = createDeferred<void>();
+        const emptyStarted = createDeferred<void>();
+        let gateOnce = true;
+
+        const provider = new McpOAuthProvider({
+          serverName: "srv",
+          authConfig: { type: "oauth", clientId: "refresh-client" },
+          storageDir: dir,
+          serverUrl: "https://example.com/mcp",
+          mode: "silent",
+          loadStateFn: async (name, storageDir, url) => {
+            const snapshot = await loadState(name, storageDir, url);
+            if (gateOnce) {
+              gateOnce = false;
+              emptyStarted.resolve();
+              await emptyGate.promise;
+            }
+            return snapshot;
+          },
+        });
+
+        const racedEmpty = provider.tokens();
+        await emptyStarted.promise;
+        await provider.saveTokens({
+          access_token: "tok-4",
+          refresh_token: "rt-4",
+          token_type: "Bearer",
+          scope: "read",
+          issuer: "https://auth.example.com",
+        });
+        emptyGate.resolve();
+        assert.equal(await racedEmpty, undefined);
+
+        // Stale invalidation must still preserve tok-4 on disk
+        await provider.invalidateCredentials("tokens");
+        assert.equal((await provider.tokens())?.access_token, "tok-4");
+      }
+    } finally {
+      await unlock?.();
       await rm(dir, { recursive: true, force: true });
     }
   });
@@ -1055,7 +1273,7 @@ describe("concurrent OAuth 401 refresh serialization & provider rotation safety"
       }
     }
 
-    // 3. SSE GET /sse always 401 -> 1 refresh, 2 GETs, SseError classified as OAuth unauthorized, no loop
+    // 3. SSE GET /sse always 401 -> 1 refresh, 2 GETs, exact UnauthorizedError, no loop / reconnect
     {
       const dir = await mkdtemp(join(tmpdir(), "pi-mcp-oauth-sse-get-loop-"));
       const server = await startRotatingRefreshServer({
@@ -1080,7 +1298,7 @@ describe("concurrent OAuth 401 refresh serialization & provider rotation safety"
         const client = new Client({ name: "test-client", version: "1.0.0" });
         await assert.rejects(
           () => client.connect(transport),
-          (err: unknown) => isOAuthUnauthorizedError(err),
+          (err: unknown) => err instanceof UnauthorizedError && isOAuthUnauthorizedError(err),
         );
         await client.close();
         assert.deepEqual(server.refreshTokensReceived, ["rt-1"]);
@@ -1127,6 +1345,455 @@ describe("concurrent OAuth 401 refresh serialization & provider rotation safety"
         await server.close();
         await rm(dir, { recursive: true, force: true });
       }
+    }
+  });
+
+  it("does not fire a duplicate POST /token on SSE GET /sse when refresh fails without deleting disk tokens (HTTP 500, invalid_scope, or held auth lock)", async () => {
+    // 1. Transient HTTP 500 (ServerError): SDK auth() falls through to provider.state() -> AuthRequiredError
+    //    without deleting disk tokens; SSE must NOT trigger a second POST /token via _authThenStart().
+    {
+      const dir = await mkdtemp(join(tmpdir(), "pi-mcp-oauth-sse-500-"));
+      const server = await startRotatingRefreshServer({
+        transport: "sse",
+        failRefreshWithStatus: 500,
+      });
+      const config: ServerConfig = {
+        transport: "sse",
+        url: server.mcpUrl,
+        args: [],
+        lifecycle: "lazy",
+        auth: { type: "oauth", clientId: "refresh-client" },
+      };
+      try {
+        await seedOAuthState({
+          storageDir: dir,
+          serverName: "srv",
+          serverUrl: server.mcpUrl,
+          issuer: server.base,
+        });
+        server.revokeAccessTokens();
+
+        const transport = createTransport("srv", config, undefined, dir);
+        const client = new Client({ name: "test-client", version: "1.0.0" });
+        await assert.rejects(
+          () => client.connect(transport),
+          (err: unknown) => err instanceof AuthRequiredError,
+        );
+        await client.close();
+        // Exactly ONE POST /token — SSEClientTransport._authThenStart() must NOT re-run auth()
+        assert.deepEqual(server.refreshTokensReceived, ["rt-1"]);
+        assert.equal(server.requestCounts.get, 1);
+        assert.equal((await getAuthStatus("srv", dir))?.hasTokens, true);
+      } finally {
+        await server.close();
+        await rm(dir, { recursive: true, force: true });
+      }
+    }
+
+    // 2. Non-invalidating OAuthError (400 invalid_scope): SDK auth() rethrows the OAuthError directly
+    //    without deleting disk tokens; SSE surfaces it directly with exactly ONE POST /token.
+    {
+      const dir = await mkdtemp(join(tmpdir(), "pi-mcp-oauth-sse-invalid-scope-"));
+      const server = await startRotatingRefreshServer({
+        transport: "sse",
+        failRefreshWithStatus: 400,
+        failRefreshErrorCode: "invalid_scope",
+      });
+      const config: ServerConfig = {
+        transport: "sse",
+        url: server.mcpUrl,
+        args: [],
+        lifecycle: "lazy",
+        auth: { type: "oauth", clientId: "refresh-client" },
+      };
+      try {
+        await seedOAuthState({
+          storageDir: dir,
+          serverName: "srv",
+          serverUrl: server.mcpUrl,
+          issuer: server.base,
+        });
+        server.revokeAccessTokens();
+
+        const transport = createTransport("srv", config, undefined, dir);
+        const client = new Client({ name: "test-client", version: "1.0.0" });
+        await assert.rejects(
+          () => client.connect(transport),
+          (err: unknown) =>
+            err instanceof Error &&
+            !(err instanceof AuthRequiredError) &&
+            /upstream failure/i.test(err.message),
+        );
+        await client.close();
+        assert.deepEqual(server.refreshTokensReceived, ["rt-1"]);
+        assert.equal(server.requestCounts.get, 1);
+        assert.equal((await getAuthStatus("srv", dir))?.hasTokens, true);
+      } finally {
+        await server.close();
+        await rm(dir, { recursive: true, force: true });
+      }
+    }
+
+    // 3. Revoked refresh_token while auth lock is held (so disk tokens cannot be deleted)
+    //    still rejects cleanly with AuthRequiredError and only ONE POST /token
+    {
+      const dir = await mkdtemp(join(tmpdir(), "pi-mcp-oauth-sse-locked-invalid-"));
+      const server = await startRotatingRefreshServer({
+        transport: "sse",
+        revokeAllRefreshTokens: true,
+      });
+      const config: ServerConfig = {
+        transport: "sse",
+        url: server.mcpUrl,
+        args: [],
+        lifecycle: "lazy",
+        auth: { type: "oauth", clientId: "refresh-client" },
+      };
+      let unlock: Awaited<ReturnType<typeof acquireAuthLock>> | undefined;
+      try {
+        await seedOAuthState({
+          storageDir: dir,
+          serverName: "srv",
+          serverUrl: server.mcpUrl,
+          issuer: server.base,
+        });
+        server.revokeAccessTokens();
+        unlock = await acquireAuthLock("srv", dir);
+
+        const transport = createTransport("srv", config, undefined, dir);
+        const client = new Client({ name: "test-client", version: "1.0.0" });
+        await assert.rejects(
+          () => client.connect(transport),
+          (err: unknown) => err instanceof AuthRequiredError,
+        );
+        await client.close();
+        assert.deepEqual(server.refreshTokensReceived, ["rt-1"]);
+        assert.equal(server.requestCounts.get, 1);
+        assert.equal((await getAuthStatus("srv", dir))?.hasTokens, true);
+      } finally {
+        await unlock?.();
+        await server.close();
+        await rm(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("McpOAuthProvider.invalidateCredentials('tokens') racing with _saveTokensSilent() never adopts stale pre-rotation disk tokens or wipes newly saved/cached tokens", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-mcp-oauth-inv-save-race-"));
+    let unlock: Awaited<ReturnType<typeof acquireAuthLock>> | undefined;
+    try {
+      // 1. Disk-save path: stale _readDiskStateForPeerReload returning tok-1 after saveTokens(tok-2)
+      //    must preserve tok-2 (never poison _cachedTokens with stale tok-1).
+      {
+        await seedOAuthState({
+          storageDir: dir,
+          serverName: "srv",
+          serverUrl: "https://example.com/mcp",
+          issuer: "https://auth.example.com",
+        });
+        const invReadStarted = createDeferred<void>();
+        const releaseInvRead = createDeferred<void>();
+        let gateNextRead = false;
+
+        const provider = new McpOAuthProvider({
+          serverName: "srv",
+          authConfig: { type: "oauth", clientId: "refresh-client" },
+          storageDir: dir,
+          serverUrl: "https://example.com/mcp",
+          mode: "silent",
+          loadStateFn: async (name, storageDir, url) => {
+            const snapshot = await loadState(name, storageDir, url);
+            if (gateNextRead) {
+              gateNextRead = false;
+              invReadStarted.resolve();
+              await releaseInvRead.promise;
+            }
+            return snapshot;
+          },
+        });
+
+        assert.equal((await provider.tokens())?.access_token, "tok-1");
+        gateNextRead = true;
+
+        const staleInvalidation = provider.invalidateCredentials("tokens");
+        await invReadStarted.promise;
+
+        await provider.saveTokens({
+          access_token: "tok-2",
+          refresh_token: "rt-2",
+          token_type: "Bearer",
+          issuer: "https://auth.example.com",
+        });
+
+        releaseInvRead.resolve();
+        await staleInvalidation;
+
+        const after = await provider.tokens();
+        assert.equal(after?.access_token, "tok-2");
+        assert.equal(after?.refresh_token, "rt-2");
+      }
+
+      // 2. Disk-save path where another caller ALREADY observed tok-2 via tokens() before stale
+      //    invalidation resumes: baselineTokens is still tok-1 so locked re-check preserves tok-2 on disk.
+      {
+        await seedOAuthState({
+          storageDir: dir,
+          serverName: "srv",
+          serverUrl: "https://example.com/mcp",
+          issuer: "https://auth.example.com",
+        });
+        const invReadStarted = createDeferred<void>();
+        const releaseInvRead = createDeferred<void>();
+        let gateNextRead = false;
+
+        const provider = new McpOAuthProvider({
+          serverName: "srv",
+          authConfig: { type: "oauth", clientId: "refresh-client" },
+          storageDir: dir,
+          serverUrl: "https://example.com/mcp",
+          mode: "silent",
+          loadStateFn: async (name, storageDir, url) => {
+            const snapshot = await loadState(name, storageDir, url);
+            if (gateNextRead) {
+              gateNextRead = false;
+              invReadStarted.resolve();
+              await releaseInvRead.promise;
+            }
+            return snapshot;
+          },
+        });
+
+        assert.equal((await provider.tokens())?.access_token, "tok-1");
+        gateNextRead = true;
+
+        const staleInvalidation = provider.invalidateCredentials("tokens");
+        await invReadStarted.promise;
+
+        await provider.saveTokens({
+          access_token: "tok-2",
+          refresh_token: "rt-2",
+          token_type: "Bearer",
+          issuer: "https://auth.example.com",
+        });
+        // Disarm _unobservedSilentSave before stale invalidation resumes
+        assert.equal((await provider.tokens())?.access_token, "tok-2");
+
+        releaseInvRead.resolve();
+        await staleInvalidation;
+
+        assert.equal((await provider.tokens())?.access_token, "tok-2");
+        assert.equal((await getAuthStatus("srv", dir))?.hasTokens, true);
+      }
+
+      // 3. AuthLockError cache path where another caller already observed cached tok-2 via tokens()
+      //    before stale invalidation resumes: must preserve cached tok-2 without wiping _cachedTokens.
+      {
+        await seedOAuthState({
+          storageDir: dir,
+          serverName: "srv",
+          serverUrl: "https://example.com/mcp",
+          issuer: "https://auth.example.com",
+        });
+        const invReadStarted = createDeferred<void>();
+        const releaseInvRead = createDeferred<void>();
+        let gateNextRead = false;
+
+        const provider = new McpOAuthProvider({
+          serverName: "srv",
+          authConfig: { type: "oauth", clientId: "refresh-client" },
+          storageDir: dir,
+          serverUrl: "https://example.com/mcp",
+          mode: "silent",
+          loadStateFn: async (name, storageDir, url) => {
+            const snapshot = await loadState(name, storageDir, url);
+            if (gateNextRead) {
+              gateNextRead = false;
+              invReadStarted.resolve();
+              await releaseInvRead.promise;
+            }
+            return snapshot;
+          },
+        });
+
+        assert.equal((await provider.tokens())?.access_token, "tok-1");
+        gateNextRead = true;
+
+        const staleInvalidation = provider.invalidateCredentials("tokens");
+        await invReadStarted.promise;
+
+        unlock = await acquireAuthLock("srv", dir);
+        await provider.saveTokens({
+          access_token: "tok-2",
+          refresh_token: "rt-2",
+          token_type: "Bearer",
+          issuer: "https://auth.example.com",
+        });
+        assert.equal((await provider.tokens())?.access_token, "tok-2");
+
+        releaseInvRead.resolve();
+        await staleInvalidation;
+
+        assert.equal((await provider.tokens())?.access_token, "tok-2");
+        await unlock();
+        unlock = undefined;
+      }
+    } finally {
+      await unlock?.();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles mid-session SSE EventSource auto-reconnect 401 refresh failures cleanly on both Client and ServerManager without background reconnect loops", async () => {
+    // 1. Direct Client: start() resolves (rejectPendingStart === null), server drops SSE stream with retry: 20,
+    //    EventSource reconnects, gets 401 -> revoked refresh -> exact AuthRequiredError via client.onerror, 1 POST /token, no further reconnects.
+    {
+      const dir = await mkdtemp(join(tmpdir(), "pi-mcp-oauth-sse-reconnect-client-"));
+      const server = await startRotatingRefreshServer({
+        transport: "sse",
+      });
+      const config: ServerConfig = {
+        transport: "sse",
+        url: server.mcpUrl,
+        args: [],
+        lifecycle: "lazy",
+        auth: { type: "oauth", clientId: "refresh-client" },
+      };
+      try {
+        await seedOAuthState({
+          storageDir: dir,
+          serverName: "srv",
+          serverUrl: server.mcpUrl,
+          issuer: server.base,
+        });
+        const transport = createTransport("srv", config, undefined, dir);
+        const client = new Client({ name: "test-client", version: "1.0.0" });
+        const authErrReceived = createDeferred<unknown>();
+        client.onerror = (err) => {
+          if (err instanceof AuthRequiredError) {
+            authErrReceived.resolve(err);
+          }
+        };
+        await client.connect(transport);
+        assert.equal(server.requestCounts.get, 1);
+
+        // Revoke access + refresh tokens and drop the SSE stream with a fast 20ms retry hint
+        server.revokeAccessTokens();
+        server.revokeRefreshTokens();
+        server.dropSseStreams(20);
+
+        const err = await authErrReceived.promise;
+        assert.ok(err instanceof AuthRequiredError);
+        // Wait past multiple 20ms retry intervals to verify EventSource stopped reconnecting
+        await new Promise((r) => setTimeout(r, 80));
+        assert.deepEqual(server.refreshTokensReceived, ["rt-1"]);
+        assert.equal(server.requestCounts.get, 2);
+        await client.close();
+      } finally {
+        await server.close();
+        await rm(dir, { recursive: true, force: true });
+      }
+    }
+
+    // 2. ServerManager: mid-session SSE drop + revoked tokens transitions server to stopped and reports AuthRequiredError via onRecoveryFailed.
+    {
+      const dir = await mkdtemp(join(tmpdir(), "pi-mcp-oauth-sse-reconnect-sm-"));
+      const server = await startRotatingRefreshServer({
+        transport: "sse",
+      });
+      const config: ServerConfig = {
+        transport: "sse",
+        url: server.mcpUrl,
+        args: [],
+        lifecycle: "lazy",
+        auth: { type: "oauth", clientId: "refresh-client" },
+      };
+      const manager = new ServerManager(
+        {
+          mcpServers: { srv: config },
+          settings: { toolPrefix: "mcp", requestTimeoutMs: 5000, maxRetries: 1 },
+        },
+        dir,
+      );
+      const recoveryFailed = createDeferred<Error>();
+      manager.setRecoveryFailedCallback((_name, err) => {
+        recoveryFailed.resolve(err);
+      });
+      try {
+        await seedOAuthState({
+          storageDir: dir,
+          serverName: "srv",
+          serverUrl: server.mcpUrl,
+          issuer: server.base,
+        });
+        await manager.startServer("srv", dir);
+        assert.equal(manager.getServer("srv")?.state, "ready");
+
+        server.revokeAccessTokens();
+        server.revokeRefreshTokens();
+        server.dropSseStreams(20);
+
+        const err = await recoveryFailed.promise;
+        assert.ok(err instanceof AuthRequiredError);
+        assert.equal(manager.getServer("srv")?.state, "stopped");
+        await new Promise((r) => setTimeout(r, 80));
+        assert.deepEqual(server.refreshTokensReceived, ["rt-1"]);
+      } finally {
+        await manager.shutdownAll();
+        await server.close();
+        await rm(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("ignores late SSE GET refresh failures after transport.close() while POST /token is still in flight", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-mcp-oauth-sse-close-race-"));
+    const refreshStarted = createDeferred<void>();
+    const releaseRefresh = createDeferred<void>();
+    const server = await startRotatingRefreshServer({
+      transport: "sse",
+      revokeAllRefreshTokens: true,
+      onRefreshRequest: async () => {
+        refreshStarted.resolve();
+        await releaseRefresh.promise;
+      },
+    });
+    const config: ServerConfig = {
+      transport: "sse",
+      url: server.mcpUrl,
+      args: [],
+      lifecycle: "lazy",
+      auth: { type: "oauth", clientId: "refresh-client" },
+    };
+    try {
+      await seedOAuthState({
+        storageDir: dir,
+        serverName: "srv",
+        serverUrl: server.mcpUrl,
+        issuer: server.base,
+      });
+      server.revokeAccessTokens();
+
+      const transport = createTransport("srv", config, undefined, dir);
+      const errorsAfterClose: unknown[] = [];
+      let closed = false;
+      transport.onerror = (err) => {
+        if (closed) errorsAfterClose.push(err);
+      };
+
+      const startPromise = transport.start();
+      await refreshStarted.promise;
+
+      closed = true;
+      await transport.close();
+      await assert.rejects(() => startPromise, /SSE transport closed before endpoint event/);
+
+      // Now let the in-flight POST /token reject; closed guard & aborted signal must suppress onerror
+      releaseRefresh.resolve();
+      await new Promise((r) => setTimeout(r, 30));
+      assert.deepEqual(errorsAfterClose, []);
+    } finally {
+      await server.close();
+      await rm(dir, { recursive: true, force: true });
     }
   });
 });
@@ -1378,92 +2045,336 @@ describe("createOAuthRefreshFetch unit edge cases", () => {
     assert.equal(boundedAuths, 1);
   });
 
-  it("aborts a waiting caller cleanly via AbortSignal without failing a non-aborted peer, and handles return401OnGetFailure", async () => {
-    const fake = createFakeAuthProvider({
-      access_token: "tok-1",
-      refresh_token: "rt-1",
-      token_type: "Bearer",
-    });
-    const gate = createDeferred<void>();
-    const wrapped = createOAuthRefreshFetch({
-      serverUrl: "https://mcp.example.com/mcp",
-      authProvider: fake.provider,
-      baseFetch: async (_input, init) => {
-        const auth = new Headers(init?.headers).get("authorization");
-        return auth === "Bearer tok-2"
-          ? new Response("ok", { status: 200 })
-          : new Response("Unauthorized", { status: 401 });
-      },
-      runAuth: async () => {
-        await gate.promise;
-        fake.setTokens({
-          access_token: "tok-2",
-          refresh_token: "rt-2",
-          token_type: "Bearer",
-        });
-        return "AUTHORIZED";
-      },
-    });
+  it("aborts waiting and pre-aborted callers without launching POST /token, and bridges GET failures via onGetFailure", async () => {
+    // 1. Pre-aborted signal with NO in-flight refresh must NOT call runAuth or tokens()
+    {
+      const idleCoordinator = createOAuthRefreshCoordinator();
+      const idleProvider = createFakeAuthProvider({
+        access_token: "tok-1",
+        refresh_token: "rt-1",
+        token_type: "Bearer",
+      });
+      let idleAuthCalls = 0;
+      const idleWrapped = createOAuthRefreshFetch({
+        serverUrl: "https://mcp.example.com/mcp",
+        authProvider: idleProvider.provider,
+        coordinator: idleCoordinator,
+        coordinatorKey: "idle-abort",
+        baseFetch: async () => new Response("Unauthorized", { status: 401 }),
+        runAuth: async () => {
+          idleAuthCalls += 1;
+          return "AUTHORIZED";
+        },
+      });
 
-    const controller = new AbortController();
-    const p1 = wrapped("https://mcp.example.com/mcp", {
-      method: "POST",
-      headers: { Authorization: "Bearer tok-1" },
-    });
-    const p2 = wrapped("https://mcp.example.com/mcp", {
-      method: "POST",
-      headers: { Authorization: "Bearer tok-1" },
-      signal: controller.signal,
-    });
+      const alreadyAborted = new AbortController();
+      alreadyAborted.abort(new Error("already-aborted"));
+      await assert.rejects(
+        () =>
+          idleWrapped("https://mcp.example.com/mcp", {
+            method: "POST",
+            headers: { Authorization: "Bearer tok-1" },
+            signal: alreadyAborted.signal,
+          }),
+        /already-aborted/,
+      );
+      assert.equal(idleAuthCalls, 0);
+      assert.equal(idleProvider.getTokensCalls(), 0);
+      assert.equal(idleCoordinator.get("idle-abort"), undefined);
+    }
 
-    controller.abort(new Error("caller-aborted"));
-    await assert.rejects(() => p2, /caller-aborted/);
+    // 2. Aborting a waiting peer does not fail a non-aborted peer, and aborting during
+    //    joinExistingAttempt's provider.tokens() read aborts before retrying baseFetch
+    {
+      const fake = createFakeAuthProvider({
+        access_token: "tok-1",
+        refresh_token: "rt-1",
+        token_type: "Bearer",
+      });
+      const gate = createDeferred<void>();
+      let tok2Fetches = 0;
+      const wrapped = createOAuthRefreshFetch({
+        serverUrl: "https://mcp.example.com/mcp",
+        authProvider: fake.provider,
+        baseFetch: async (_input, init) => {
+          const auth = new Headers(init?.headers).get("authorization");
+          if (auth === "Bearer tok-2") {
+            tok2Fetches += 1;
+            return new Response("ok", { status: 200 });
+          }
+          return new Response("Unauthorized", { status: 401 });
+        },
+        runAuth: async () => {
+          await gate.promise;
+          fake.setTokens({
+            access_token: "tok-2",
+            refresh_token: "rt-2",
+            token_type: "Bearer",
+          });
+          return "AUTHORIZED";
+        },
+      });
 
-    // Pre-aborted signal rejects immediately
-    const preAborted = new AbortController();
-    preAborted.abort();
-    await assert.rejects(
-      () =>
-        wrapped("https://mcp.example.com/mcp", {
-          method: "POST",
-          headers: { Authorization: "Bearer tok-1" },
-          signal: preAborted.signal,
-        }),
-      (err: unknown) => err instanceof Error && err.name === "AbortError",
-    );
+      const controller = new AbortController();
+      const p1 = wrapped("https://mcp.example.com/mcp", {
+        method: "POST",
+        headers: { Authorization: "Bearer tok-1" },
+      });
+      const p2 = wrapped("https://mcp.example.com/mcp", {
+        method: "POST",
+        headers: { Authorization: "Bearer tok-1" },
+        signal: controller.signal,
+      });
 
-    gate.resolve();
-    const res1 = await p1;
-    assert.equal(res1.status, 200);
+      controller.abort(new Error("caller-aborted"));
+      await assert.rejects(() => p2, /caller-aborted/);
 
-    // return401OnGetFailure: returns original 401 on GET failure, throws on POST failure
-    const failing = createFakeAuthProvider({
-      access_token: "tok-1",
-      refresh_token: "rt-1",
-      token_type: "Bearer",
-    });
-    const sseWrapped = createOAuthRefreshFetch({
-      serverUrl: "https://mcp.example.com/sse",
-      authProvider: failing.provider,
-      return401OnGetFailure: true,
-      baseFetch: async () => new Response("Unauthorized", { status: 401 }),
-      runAuth: async () => {
-        throw new AuthRequiredError("srv");
-      },
-    });
-    const getRes = await sseWrapped("https://mcp.example.com/sse", {
-      method: "GET",
-      headers: { Authorization: "Bearer tok-1" },
-    });
-    assert.equal(getRes.status, 401);
-    await assert.rejects(
-      () =>
-        sseWrapped("https://mcp.example.com/messages", {
-          method: "POST",
-          headers: { Authorization: "Bearer tok-1" },
-        }),
-      (err: unknown) => err instanceof AuthRequiredError,
-    );
+      // Pre-aborted signal while a refresh is in flight rejects immediately
+      const preAborted = new AbortController();
+      preAborted.abort();
+      await assert.rejects(
+        () =>
+          wrapped("https://mcp.example.com/mcp", {
+            method: "POST",
+            headers: { Authorization: "Bearer tok-1" },
+            signal: preAborted.signal,
+          }),
+        (err: unknown) => err instanceof Error && err.name === "AbortError",
+      );
+
+      gate.resolve();
+      const res1 = await p1;
+      assert.equal(res1.status, 200);
+      assert.equal(tok2Fetches, 1);
+
+      // Abort during joinExistingAttempt's post-wait provider.tokens() read
+      const joinCoordinator = createOAuthRefreshCoordinator();
+      const joinGate = createDeferred<void>();
+      const tokensReadStarted = createDeferred<void>();
+      const releaseTokensRead = createDeferred<void>();
+      const leaderProvider = createFakeAuthProvider({
+        access_token: "tok-1",
+        refresh_token: "rt-1",
+        token_type: "Bearer",
+      });
+      const waiterProvider: OAuthClientProvider = {
+        ...leaderProvider.provider,
+        tokens: async () => {
+          tokensReadStarted.resolve();
+          await releaseTokensRead.promise;
+          return { access_token: "tok-2", refresh_token: "rt-2", token_type: "Bearer" };
+        },
+      };
+      let waiterRetries = 0;
+      const leaderFetch = createOAuthRefreshFetch({
+        serverUrl: "https://mcp.example.com/mcp",
+        authProvider: leaderProvider.provider,
+        coordinator: joinCoordinator,
+        coordinatorKey: "join-tokens-abort",
+        baseFetch: async (_input, init) =>
+          new Headers(init?.headers).get("authorization") === "Bearer tok-2"
+            ? new Response("ok", { status: 200 })
+            : new Response("Unauthorized", { status: 401 }),
+        runAuth: async () => {
+          await joinGate.promise;
+          leaderProvider.setTokens({
+            access_token: "tok-2",
+            refresh_token: "rt-2",
+            token_type: "Bearer",
+          });
+          return "AUTHORIZED";
+        },
+      });
+      const waiterFetch = createOAuthRefreshFetch({
+        serverUrl: "https://mcp.example.com/mcp",
+        authProvider: waiterProvider,
+        coordinator: joinCoordinator,
+        coordinatorKey: "join-tokens-abort",
+        baseFetch: async (_input, init) => {
+          if (new Headers(init?.headers).get("authorization") === "Bearer tok-2") {
+            waiterRetries += 1;
+            return new Response("ok", { status: 200 });
+          }
+          return new Response("Unauthorized", { status: 401 });
+        },
+      });
+
+      const waiterAbort = new AbortController();
+      const leaderReq = leaderFetch("https://mcp.example.com/mcp", {
+        method: "POST",
+        headers: { Authorization: "Bearer tok-1" },
+      });
+      const waiterReq = waiterFetch("https://mcp.example.com/mcp", {
+        method: "POST",
+        headers: { Authorization: "Bearer tok-1" },
+        signal: waiterAbort.signal,
+      });
+      joinGate.resolve();
+      await tokensReadStarted.promise;
+      waiterAbort.abort(new Error("aborted-during-tokens-read"));
+      // Must reject immediately without waiting for releaseTokensRead.resolve()!
+      await assert.rejects(() => waiterReq, /aborted-during-tokens-read/);
+      releaseTokensRead.resolve();
+      assert.equal((await leaderReq).status, 200);
+      assert.equal(waiterRetries, 0);
+
+      // Abort during cancelResponseBody(response) must skip retry baseFetch completely
+      const cancelAbort = new AbortController();
+      const cancelProvider = createFakeAuthProvider({
+        access_token: "tok-1",
+        refresh_token: "rt-1",
+        token_type: "Bearer",
+      });
+      let cancelRetryCalls = 0;
+      const cancelWrapped = createOAuthRefreshFetch({
+        serverUrl: "https://mcp.example.com/mcp",
+        authProvider: cancelProvider.provider,
+        baseFetch: async (_input, init) => {
+          if (new Headers(init?.headers).get("authorization") === "Bearer tok-2") {
+            cancelRetryCalls += 1;
+            return new Response("ok", { status: 200 });
+          }
+          const stream = new ReadableStream({
+            cancel() {
+              cancelAbort.abort(new Error("aborted-during-cancel"));
+            },
+          });
+          return new Response(stream, { status: 401 });
+        },
+        runAuth: async () => {
+          cancelProvider.setTokens({
+            access_token: "tok-2",
+            refresh_token: "rt-2",
+            token_type: "Bearer",
+          });
+          return "AUTHORIZED";
+        },
+      });
+      await assert.rejects(
+        () =>
+          cancelWrapped("https://mcp.example.com/mcp", {
+            method: "POST",
+            headers: { Authorization: "Bearer tok-1" },
+            signal: cancelAbort.signal,
+          }),
+        /aborted-during-cancel/,
+      );
+      assert.equal(cancelRetryCalls, 0);
+    }
+
+    // 3. onGetFailure: delivers exact error and throws AbortError on GET refresh failure and
+    //    GET post-refresh 401; throws directly on POST failure; ignores pre-aborted GET;
+    //    isolates throwing onGetFailure hooks so EventSource still receives AbortError.
+    {
+      const failing = createFakeAuthProvider({
+        access_token: "tok-1",
+        refresh_token: "rt-1",
+        token_type: "Bearer",
+      });
+      const reported: unknown[] = [];
+      let authCalls = 0;
+      const sseWrapped = createOAuthRefreshFetch({
+        serverUrl: "https://mcp.example.com/sse",
+        authProvider: failing.provider,
+        onGetFailure: (err) => reported.push(err),
+        baseFetch: async () => new Response("Unauthorized", { status: 401 }),
+        runAuth: async () => {
+          authCalls += 1;
+          throw new AuthRequiredError("srv");
+        },
+      });
+
+      await assert.rejects(
+        () =>
+          sseWrapped("https://mcp.example.com/sse", {
+            method: "GET",
+            headers: { Authorization: "Bearer tok-1" },
+          }),
+        (err: unknown) => err instanceof Error && err.name === "AbortError",
+      );
+      assert.equal(reported.length, 1);
+      assert.ok(reported[0] instanceof AuthRequiredError);
+
+      // POST throws original error directly without invoking onGetFailure
+      await assert.rejects(
+        () =>
+          sseWrapped("https://mcp.example.com/messages", {
+            method: "POST",
+            headers: { Authorization: "Bearer tok-1" },
+          }),
+        (err: unknown) => err instanceof AuthRequiredError,
+      );
+      assert.equal(reported.length, 1);
+
+      // Pre-aborted GET does not call runAuth or onGetFailure
+      const abortedGet = new AbortController();
+      abortedGet.abort(new Error("get-aborted"));
+      const authBeforeAbort = authCalls;
+      await assert.rejects(
+        () =>
+          sseWrapped("https://mcp.example.com/sse", {
+            method: "GET",
+            headers: { Authorization: "Bearer tok-1" },
+            signal: abortedGet.signal,
+          }),
+        /get-aborted/,
+      );
+      assert.equal(authCalls, authBeforeAbort);
+      assert.equal(reported.length, 1);
+
+      // Throwing onGetFailure hook must still propagate AbortError to EventSource
+      const throwingHookWrapped = createOAuthRefreshFetch({
+        serverUrl: "https://mcp.example.com/sse",
+        authProvider: failing.provider,
+        onGetFailure: () => {
+          throw new Error("onerror exploded");
+        },
+        baseFetch: async () => new Response("Unauthorized", { status: 401 }),
+        runAuth: async () => {
+          throw new AuthRequiredError("srv");
+        },
+      });
+      await assert.rejects(
+        () =>
+          throwingHookWrapped("https://mcp.example.com/sse", {
+            method: "GET",
+            headers: { Authorization: "Bearer tok-1" },
+          }),
+        (err: unknown) => err instanceof Error && err.name === "AbortError",
+      );
+
+      // Post-refresh 401 on GET reports UnauthorizedError via onGetFailure and throws AbortError
+      const always401Provider = createFakeAuthProvider({
+        access_token: "tok-1",
+        refresh_token: "rt-1",
+        token_type: "Bearer",
+      });
+      const postRefreshReported: unknown[] = [];
+      const ssePostRefresh401 = createOAuthRefreshFetch({
+        serverUrl: "https://mcp.example.com/sse",
+        authProvider: always401Provider.provider,
+        onGetFailure: (err) => postRefreshReported.push(err),
+        baseFetch: async () => new Response("Unauthorized", { status: 401 }),
+        runAuth: async () => {
+          always401Provider.setTokens({
+            access_token: "tok-2",
+            refresh_token: "rt-2",
+            token_type: "Bearer",
+          });
+          return "AUTHORIZED";
+        },
+      });
+      await assert.rejects(
+        () =>
+          ssePostRefresh401("https://mcp.example.com/sse", {
+            method: "GET",
+            headers: { Authorization: "Bearer tok-1" },
+          }),
+        (err: unknown) => err instanceof Error && err.name === "AbortError",
+      );
+      assert.equal(postRefreshReported.length, 1);
+      assert.ok(postRefreshReported[0] instanceof UnauthorizedError);
+    }
   });
 
   it("handles 3-way token-generation handoff and falls back to awaited token when peer cached rotated token in memory only", async () => {
