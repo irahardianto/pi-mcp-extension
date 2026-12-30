@@ -597,6 +597,7 @@ export class ToolBridge {
     this.activeServerExposures.clear();
     this.indirectFilteredServers.clear();
     this.serverTimeouts.clear();
+    this.exposureRestore.reset();
   }
 
   /**
