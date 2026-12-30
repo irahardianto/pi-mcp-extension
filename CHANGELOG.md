@@ -6,6 +6,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.18.0] - 2026-12-30
+
 ### Added
 - Offer to disable Pi's `builtin:mcp` when this extension is installed globally, and add `/mcp:builtin <enable|disable>` to change it later. `settings.json` changes only if you accept, and it does not ask if a `builtin:mcp` entry exists (#400).
 
