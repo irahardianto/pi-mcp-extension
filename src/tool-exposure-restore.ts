@@ -157,13 +157,15 @@ export class ToolExposureRestore {
   }
 
   flush(force = false): void {
-    if (this.isDeferred() || this.narrowed.size === 0) return;
+    if ((!force && this.isDeferred()) || this.narrowed.size === 0) return;
     // WHY: Pi 1.3.0 clears every pending name on the first removal. Wait for sibling eager servers,
-    // lazy servers, and late peer extensions unless a turn is about to start (`force = true`).
+    // lazy servers, and late peer extensions unless a turn is about to start (`force = true`),
+    // because Pi clears `_pendingToolNames` at the start of the run regardless.
     const active = this.pi.getActiveTools();
     const activeSet = new Set(active);
     const waitingForPending =
-      !this.previousActive || [...this.previousActive].some((name) => !activeSet.has(name));
+      !this.previousActive ||
+      [...this.previousActive].some((name) => !this.narrowed.has(name) && !activeSet.has(name));
     if (!force && waitingForPending) return;
 
     const toDrop = new Set<string>();
@@ -177,8 +179,11 @@ export class ToolExposureRestore {
       this.pi.setActiveTools(next);
       // WHY: removing any active tool clears Pi's `_pendingToolNames`, so the live active set is
       // now complete for any subsequent in-process reload while the persisted snapshot stays intact.
-      for (const name of toDrop) this.direct.delete(name);
       this.previousActive = new Set(next);
+    }
+    for (const name of toDrop) {
+      this.direct.delete(name);
+      this.previousActive?.delete(name);
     }
     this.narrowed.clear();
   }
