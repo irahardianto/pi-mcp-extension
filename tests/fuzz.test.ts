@@ -22,7 +22,7 @@
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import * as Type from "typebox";
 import type { TSchema } from "typebox";
 import { sanitizeStderrLine } from "../src/server-manager.js";
@@ -101,8 +101,8 @@ const DEFAULT_NUM_RUNS = 200;
 const NUM_RUNS = parsePositiveInteger(process.env.FAST_CHECK_NUM_RUNS) ?? DEFAULT_NUM_RUNS;
 const SEED = parseInteger(process.env.FAST_CHECK_SEED);
 
-function testOptions<Ts extends [unknown, ...unknown[]]>(overrideRuns?: number): fc.Parameters<Ts> {
-  const options: fc.Parameters<Ts> = { numRuns: overrideRuns ?? NUM_RUNS };
+function testOptions(overrideRuns?: number): Pick<fc.Parameters<never>, "numRuns" | "seed"> {
+  const options: Pick<fc.Parameters<never>, "numRuns" | "seed"> = { numRuns: overrideRuns ?? NUM_RUNS };
   if (SEED !== undefined) {
     options.seed = SEED;
   }
@@ -144,8 +144,8 @@ const arbitraryHeaderValue = fc
 // ─── Suite 1: sanitizeStderrLine / sanitizeTerminalText ───────────────────────
 
 describe("fuzz: sanitizeStderrLine", () => {
-  it("output never contains C0/C1 control chars or ESC, never splits surrogate pairs, and respects maxLength", () => {
-    fc.assert(
+  it("output never contains C0/C1 control chars or ESC, never splits surrogate pairs, and respects maxLength", async () => {
+    await fc.assert(
       fc.property(arbitraryString, (line) => {
         const sanitized = sanitizeStderrLine(line);
         assert.equal(typeof sanitized, "string");
@@ -165,8 +165,8 @@ describe("fuzz: sanitizeStderrLine", () => {
     );
   });
 
-  it("is strictly idempotent on all inputs", () => {
-    fc.assert(
+  it("is strictly idempotent on all inputs", async () => {
+    await fc.assert(
       fc.property(arbitraryString, (line) => {
         const first = sanitizeStderrLine(line);
         const second = sanitizeStderrLine(first);
@@ -176,11 +176,11 @@ describe("fuzz: sanitizeStderrLine", () => {
     );
   });
 
-  it("preserves clean single-line text without escapes or control characters within maxLength", () => {
+  it("preserves clean single-line text without escapes or control characters within maxLength", async () => {
     // Generate single-line printable ASCII strings within the 500-char default limit
     const cleanString = fc.stringMatching(/^[\x20-\x7e]{0,500}$/);
 
-    fc.assert(
+    await fc.assert(
       fc.property(cleanString, (clean) => {
         assert.equal(sanitizeStderrLine(clean), clean, "Clean string must not be modified");
       }),
@@ -188,7 +188,7 @@ describe("fuzz: sanitizeStderrLine", () => {
     );
   });
 
-  it("strips ANSI escape sequences (CSI, OSC, DCS, ST) and trailing carriage returns", () => {
+  it("strips ANSI escape sequences (CSI, OSC, DCS, ST) and trailing carriage returns", async () => {
     const ansiSequence = fc.oneof(
       fc.constant("\x1b[31;1m"),
       fc.constant("\x1b[0m"),
@@ -205,7 +205,7 @@ describe("fuzz: sanitizeStderrLine", () => {
       .array(fc.oneof(fc.string({ unit: "grapheme-ascii" }), ansiSequence), { maxLength: 20 })
       .map((chunks) => chunks.join(""));
 
-    fc.assert(
+    await fc.assert(
       fc.property(noisyString, (noisy) => {
         const sanitized = sanitizeStderrLine(noisy);
         assert.ok(!/[\x00-\x1f\x7f-\x9f]/.test(sanitized));
@@ -220,8 +220,8 @@ describe("fuzz: sanitizeStderrLine", () => {
 // ─── Suite 2: isOAuthUnauthorizedError ────────────────────────────────────────
 
 describe("fuzz: isOAuthUnauthorizedError", () => {
-  it("never throws on arbitrary JS values and always returns a boolean", () => {
-    fc.assert(
+  it("never throws on arbitrary JS values and always returns a boolean", async () => {
+    await fc.assert(
       fc.property(fc.anything(), (val) => {
         const result = isOAuthUnauthorizedError(val);
         assert.equal(typeof result, "boolean");
@@ -230,8 +230,8 @@ describe("fuzz: isOAuthUnauthorizedError", () => {
     );
   });
 
-  it("terminates safely and returns a boolean on cyclic cause graphs", () => {
-    fc.assert(
+  it("terminates safely and returns a boolean on cyclic cause graphs", async () => {
+    await fc.assert(
       fc.property(
         fc.string(),
         fc.option(fc.integer({ min: 100, max: 599 })),
@@ -253,12 +253,12 @@ describe("fuzz: isOAuthUnauthorizedError", () => {
     );
   });
 
-  it("never classifies HTTP status codes 100..599 other than 401 and 403 as unauthorized", () => {
+  it("never classifies HTTP status codes 100..599 other than 401 and 403 as unauthorized", async () => {
     const non401Status = fc
       .integer({ min: 100, max: 599 })
       .filter((s) => s !== 401 && s !== 403);
 
-    fc.assert(
+    await fc.assert(
       fc.property(non401Status, fc.string(), (status, extra) => {
         // Even if message mentions 401 or Unauthorized, an explicit non-401/403 status is rejected
         const errObj = {
@@ -275,8 +275,8 @@ describe("fuzz: isOAuthUnauthorizedError", () => {
     );
   });
 
-  it("classifies HTTP status 401 as unauthorized", () => {
-    fc.assert(
+  it("classifies HTTP status 401 as unauthorized", async () => {
+    await fc.assert(
       fc.property(fc.string(), (message) => {
         assert.equal(isOAuthUnauthorizedError({ status: 401, message }), true);
         assert.equal(isOAuthUnauthorizedError({ statusCode: 401, message }), true);
@@ -286,8 +286,8 @@ describe("fuzz: isOAuthUnauthorizedError", () => {
     );
   });
 
-  it("classifies HTTP status 403 as unauthorized only with insufficient_scope or trying upscoping", () => {
-    fc.assert(
+  it("classifies HTTP status 403 as unauthorized only with insufficient_scope or trying upscoping", async () => {
+    await fc.assert(
       fc.property(fc.string(), (extra) => {
         const withScope = Object.assign(new Error(`Access denied: insufficient_scope for action ${extra}`), { status: 403 });
         assert.equal(isOAuthUnauthorizedError(withScope), true);
@@ -304,12 +304,12 @@ describe("fuzz: isOAuthUnauthorizedError", () => {
     );
   });
 
-  it("never classifies error messages reporting non-401/403 HTTP status as unauthorized", () => {
+  it("never classifies error messages reporting non-401/403 HTTP status as unauthorized", async () => {
     const non401Status = fc
       .integer({ min: 100, max: 599 })
       .filter((s) => s !== 401 && s !== 403);
 
-    fc.assert(
+    await fc.assert(
       fc.property(non401Status, (status) => {
         // Construct messages that report non-401/403 HTTP status before any 401 substring
         const msg1 = new Error(`HTTP ${status}: server returned error (was trying 401 retry)`);
@@ -325,8 +325,8 @@ describe("fuzz: isOAuthUnauthorizedError", () => {
     );
   });
 
-  it("never classifies McpError with code 'tool' as unauthorized", () => {
-    fc.assert(
+  it("never classifies McpError with code 'tool' as unauthorized", async () => {
+    await fc.assert(
       fc.property(fc.string(), (msg) => {
         const toolErr = new McpError(`HTTP 401 Unauthorized invalid_token ${msg}`, "srv", "tool");
         assert.equal(
@@ -343,8 +343,8 @@ describe("fuzz: isOAuthUnauthorizedError", () => {
 // ─── Suite 3: isSafeAuthorizationUrl ──────────────────────────────────────────
 
 describe("fuzz: isSafeAuthorizationUrl", () => {
-  it("never throws on arbitrary strings and returns a boolean", () => {
-    fc.assert(
+  it("never throws on arbitrary strings and returns a boolean", async () => {
+    await fc.assert(
       fc.property(arbitraryString, (s) => {
         const result = isSafeAuthorizationUrl(s);
         assert.equal(typeof result, "boolean");
@@ -353,8 +353,8 @@ describe("fuzz: isSafeAuthorizationUrl", () => {
     );
   });
 
-  it("returns true only for https: or http: with loopback host", () => {
-    fc.assert(
+  it("returns true only for https: or http: with loopback host", async () => {
+    await fc.assert(
       fc.property(arbitraryString, (s) => {
         const isSafe = isSafeAuthorizationUrl(s);
         if (isSafe) {
@@ -376,7 +376,7 @@ describe("fuzz: isSafeAuthorizationUrl", () => {
     );
   });
 
-  it("strictly rejects dangerous URI schemes", () => {
+  it("strictly rejects dangerous URI schemes", async () => {
     const dangerousScheme = fc.constantFrom(
       "javascript:",
       "file:",
@@ -388,7 +388,7 @@ describe("fuzz: isSafeAuthorizationUrl", () => {
       "mailto:",
     );
 
-    fc.assert(
+    await fc.assert(
       fc.property(dangerousScheme, fc.string(), (scheme, rest) => {
         const url = `${scheme}//${rest}`;
         assert.equal(isSafeAuthorizationUrl(url), false, `Scheme ${scheme} must be rejected`);
@@ -397,9 +397,9 @@ describe("fuzz: isSafeAuthorizationUrl", () => {
     );
   });
 
-  it("strictly rejects remote http: URLs", () => {
+  it("strictly rejects remote http: URLs", async () => {
     const remoteDomain = fc.domain();
-    fc.assert(
+    await fc.assert(
       fc.property(remoteDomain, fc.integer({ min: 1, max: 65535 }), (domain, port) => {
         // Exclude loopback names
         if (["localhost", "127.0.0.1", "::1", "[::1]"].includes(domain)) return;
@@ -414,8 +414,8 @@ describe("fuzz: isSafeAuthorizationUrl", () => {
 // ─── Suite 4: parseCallbackUrl ────────────────────────────────────────────────
 
 describe("fuzz: parseCallbackUrl", () => {
-  it("only throws CallbackUrlValidationError on arbitrary input strings", () => {
-    fc.assert(
+  it("only throws CallbackUrlValidationError on arbitrary input strings", async () => {
+    await fc.assert(
       fc.property(arbitraryString, (input) => {
         try {
           const res = parseCallbackUrl(input);
@@ -442,10 +442,10 @@ describe("fuzz: parseCallbackUrl", () => {
     );
   });
 
-  it("roundtrips valid callback URLs with state and code", () => {
+  it("roundtrips valid callback URLs with state and code", async () => {
     const validToken = fc.stringMatching(/^[a-zA-Z0-9_\-.]{1,64}$/);
 
-    fc.assert(
+    await fc.assert(
       fc.property(
         fc.integer({ min: 1024, max: 65535 }),
         validToken,
@@ -461,10 +461,10 @@ describe("fuzz: parseCallbackUrl", () => {
     );
   });
 
-  it("returns error payload when OAuth error parameter is present", () => {
+  it("returns error payload when OAuth error parameter is present", async () => {
     const validToken = fc.stringMatching(/^[a-zA-Z0-9_\-.]{1,64}$/);
 
-    fc.assert(
+    await fc.assert(
       fc.property(
         fc.integer({ min: 1024, max: 65535 }),
         validToken,
@@ -488,8 +488,8 @@ describe("fuzz: parseCallbackUrl", () => {
     );
   });
 
-  it("rejects callback URLs missing the state parameter", () => {
-    fc.assert(
+  it("rejects callback URLs missing the state parameter", async () => {
+    await fc.assert(
       fc.property(fc.stringMatching(/^[a-zA-Z0-9]{1,32}$/), (code) => {
         const url = `http://localhost:8080/callback?code=${code}`;
         assert.throws(
@@ -501,10 +501,10 @@ describe("fuzz: parseCallbackUrl", () => {
     );
   });
 
-  it("enforces expectedState string and predicate matching", () => {
+  it("enforces expectedState string and predicate matching", async () => {
     const validToken = fc.stringMatching(/^[a-zA-Z0-9]{1,32}$/);
 
-    fc.assert(
+    await fc.assert(
       fc.property(validToken, validToken, validToken, (state, expectedState, code) => {
         const url = `http://127.0.0.1:4000/callback?state=${state}&code=${code}`;
         if (state === expectedState) {
@@ -521,11 +521,11 @@ describe("fuzz: parseCallbackUrl", () => {
     );
   });
 
-  it("enforces redirectUrl matching: rejects mismatched port/origin with wrong_origin, mismatched path with wrong_path, and accepts matching URLs", () => {
+  it("enforces redirectUrl matching: rejects mismatched port/origin with wrong_origin, mismatched path with wrong_path, and accepts matching URLs", async () => {
     const validToken = fc.stringMatching(/^[a-zA-Z0-9_\-.]{1,32}$/);
     const validPath = fc.stringMatching(/^\/[a-z0-9_\-/]{1,32}$/);
 
-    fc.assert(
+    await fc.assert(
       fc.property(
         fc.integer({ min: 1024, max: 65535 }),
         fc.integer({ min: 1024, max: 65535 }),
@@ -564,7 +564,7 @@ describe("fuzz: parseCallbackUrl", () => {
 // ─── Suite 5: orderUnionMembers & convertJsonSchemaToTypebox ──────────────────
 
 describe("fuzz: orderUnionMembers & convertJsonSchemaToTypebox", () => {
-  it("orderUnionMembers partitions null schemas strictly before non-null schemas", () => {
+  it("orderUnionMembers partitions null schemas strictly before non-null schemas", async () => {
     const memberArb = fc.oneof(
       fc.constant(Type.Type.Null()),
       fc.constant(Type.Type.String()),
@@ -576,7 +576,7 @@ describe("fuzz: orderUnionMembers & convertJsonSchemaToTypebox", () => {
       fc.constant({ type: "null" }),
     );
 
-    fc.assert(
+    await fc.assert(
       fc.property(fc.array(memberArb, { maxLength: 25 }), (members) => {
         const ordered = orderUnionMembers(members);
         assert.equal(ordered.length, members.length, "Length must be preserved");
@@ -597,8 +597,8 @@ describe("fuzz: orderUnionMembers & convertJsonSchemaToTypebox", () => {
     );
   });
 
-  it("convertJsonSchemaToTypebox never throws or hangs on arbitrary schema objects", () => {
-    fc.assert(
+  it("convertJsonSchemaToTypebox never throws or hangs on arbitrary schema objects", async () => {
+    await fc.assert(
       fc.property(fc.dictionary(fc.string(), fc.jsonValue()), (schema) => {
         const result = convertJsonSchemaToTypebox(schema);
         assert.equal(typeof result, "object");
@@ -608,8 +608,8 @@ describe("fuzz: orderUnionMembers & convertJsonSchemaToTypebox", () => {
     );
   });
 
-  it("convertJsonSchemaToTypebox breaks recursive and circular $ref cycles safely", () => {
-    fc.assert(
+  it("convertJsonSchemaToTypebox breaks recursive and circular $ref cycles safely", async () => {
+    await fc.assert(
       fc.property(fc.stringMatching(/^[a-z]{1,10}$/), (defName) => {
         const defs = {
           [defName]: {
@@ -640,7 +640,7 @@ describe("fuzz: orderUnionMembers & convertJsonSchemaToTypebox", () => {
     );
   });
 
-  it("convertJsonSchemaToTypebox orders Type.Null() first in nullable multi-type arrays", () => {
+  it("convertJsonSchemaToTypebox orders Type.Null() first in nullable multi-type arrays", async () => {
     const typesWithNull = fc.constantFrom(
       ["string", "null"],
       ["null", "string"],
@@ -649,7 +649,7 @@ describe("fuzz: orderUnionMembers & convertJsonSchemaToTypebox", () => {
       ["null", "number", "string"],
     );
 
-    fc.assert(
+    await fc.assert(
       fc.property(typesWithNull, (types) => {
         const result = convertJsonSchemaToTypebox({ type: types });
         assert.equal(typeof result, "object");
@@ -665,8 +665,8 @@ describe("fuzz: orderUnionMembers & convertJsonSchemaToTypebox", () => {
     );
   });
 
-  it("convertJsonSchemaToTypebox generates clean object without patternProperties for empty objects", () => {
-    fc.assert(
+  it("convertJsonSchemaToTypebox generates clean object without patternProperties for empty objects", async () => {
+    await fc.assert(
       fc.property(fc.constant({ type: "object", properties: {} }), (schema) => {
         const result = convertJsonSchemaToTypebox(schema) as Record<string, unknown>;
         assert.equal(result["type"], "object");
@@ -676,7 +676,7 @@ describe("fuzz: orderUnionMembers & convertJsonSchemaToTypebox", () => {
     );
   });
 
-  it("convertJsonSchemaToTypebox orders Type.Null() first for nullable unions nested in object properties and array items", () => {
+  it("convertJsonSchemaToTypebox orders Type.Null() first for nullable unions nested in object properties and array items", async () => {
     const nullableTypeCombos = fc.constantFrom(
       ["string", "null"],
       ["null", "number"],
@@ -684,7 +684,7 @@ describe("fuzz: orderUnionMembers & convertJsonSchemaToTypebox", () => {
     );
     const propName = fc.stringMatching(/^[a-zA-Z_][a-zA-Z0-9_]{0,10}$/);
 
-    fc.assert(
+    await fc.assert(
       fc.property(
         propName,
         nullableTypeCombos,
@@ -733,7 +733,7 @@ describe("fuzz: orderUnionMembers & convertJsonSchemaToTypebox", () => {
     );
   });
 
-  it("convertJsonSchemaToTypebox output compiles cleanly under TypeBox for arbitrary pattern strings (#329)", () => {
+  it("convertJsonSchemaToTypebox output compiles cleanly under TypeBox for arbitrary pattern strings (#329)", async () => {
     const trickyPatterns = fc.oneof(
       arbitraryString,
       fc.constantFrom(
@@ -747,7 +747,7 @@ describe("fuzz: orderUnionMembers & convertJsonSchemaToTypebox", () => {
       ),
     );
 
-    fc.assert(
+    await fc.assert(
       fc.property(trickyPatterns, (pattern) => {
         const schema = {
           type: "object",
@@ -767,7 +767,7 @@ describe("fuzz: orderUnionMembers & convertJsonSchemaToTypebox", () => {
     );
   });
 
-  it("convertJsonSchemaToTypebox and buildMcpResultSchema preserve Object.prototype property names and survive prototype-named types (#330)", () => {
+  it("convertJsonSchemaToTypebox and buildMcpResultSchema preserve Object.prototype property names and survive prototype-named types (#330)", async () => {
     const protoKeyArb = fc.constantFrom(
       "toString",
       "constructor",
@@ -778,7 +778,7 @@ describe("fuzz: orderUnionMembers & convertJsonSchemaToTypebox", () => {
     );
     const propTypeArb = fc.constantFrom("string", "number", "boolean", "toString", "constructor", "__proto__");
 
-    fc.assert(
+    await fc.assert(
       fc.property(
         fc.uniqueArray(protoKeyArb, { minLength: 1, maxLength: 6 }),
         propTypeArb,
@@ -830,7 +830,7 @@ describe("fuzz: orderUnionMembers & convertJsonSchemaToTypebox", () => {
     );
   });
 
-  it("convertJsonSchemaToTypebox translates Draft-04 boolean exclusive bounds cleanly and enforces boundary semantics (#347)", () => {
+  it("convertJsonSchemaToTypebox translates Draft-04 boolean exclusive bounds cleanly and enforces boundary semantics (#347)", async () => {
     const boundArb = fc.option(fc.integer({ min: -1000, max: 1000 }), { nil: undefined });
     const flagArb = fc.oneof(
       fc.constant(undefined),
@@ -838,7 +838,7 @@ describe("fuzz: orderUnionMembers & convertJsonSchemaToTypebox", () => {
       fc.integer({ min: -1000, max: 1000 }),
     );
 
-    fc.assert(
+    await fc.assert(
       fc.property(
         fc.constantFrom("number", "integer"),
         boundArb,
@@ -892,7 +892,7 @@ describe("fuzz: orderUnionMembers & convertJsonSchemaToTypebox", () => {
     );
   });
 
-  it("convertJsonSchemaToTypebox compiles cleanly for arbitrary patternProperties, boolean schemas, non-primitive const/enum, $ref siblings, not, propertyNames, and dependentRequired (#347)", () => {
+  it("convertJsonSchemaToTypebox compiles cleanly for arbitrary patternProperties, boolean schemas, non-primitive const/enum, $ref siblings, not, propertyNames, and dependentRequired (#347)", async () => {
     const patternKeyArb = fc.oneof(
       arbitraryString,
       fc.constantFrom("(?i)^x-", "\\Afoo\\z", "[\\w-\\.]", "^x-[a-z]+$", "__proto__", "constructor"),
@@ -904,7 +904,7 @@ describe("fuzz: orderUnionMembers & convertJsonSchemaToTypebox", () => {
     );
     const depKeyArb = fc.constantFrom("a", "b", "c", "__proto__", "constructor");
 
-    fc.assert(
+    await fc.assert(
       fc.property(
         fc.uniqueArray(fc.tuple(patternKeyArb, subSchemaArb), {
           minLength: 1,
@@ -983,8 +983,8 @@ describe("fuzz: orderUnionMembers & convertJsonSchemaToTypebox", () => {
 // ─── Suite 6: buildToolName ───────────────────────────────────────────────────
 
 describe("fuzz: buildToolName", () => {
-  it("always returns identifier matching /^[a-zA-Z0-9_]+$/ with length <= 64", () => {
-    fc.assert(
+  it("always returns identifier matching /^[a-zA-Z0-9_]+$/ with length <= 64", async () => {
+    await fc.assert(
       fc.property(
         arbitraryString,
         arbitraryString,
@@ -1008,10 +1008,10 @@ describe("fuzz: buildToolName", () => {
     );
   });
 
-  it("forceHash disambiguates names that would otherwise sanitize to identical strings", () => {
+  it("forceHash disambiguates names that would otherwise sanitize to identical strings", async () => {
     const component = fc.stringMatching(/^[a-zA-Z0-9]{1,20}$/);
 
-    fc.assert(
+    await fc.assert(
       fc.property(component, component, (server, tool) => {
         // e.g. "a-b" vs "a_b" sanitize identically to "a_b"
         const nameHyphen = buildToolName("mcp", `${server}-sub`, tool, true);
@@ -1086,7 +1086,7 @@ describe("fuzz: ToolBridge intra-server name assignment", () => {
     });
 
     await fc.assert(
-      fc.asyncProperty(toolSet, async (toolNames) => {
+      fc.property(toolSet, async (toolNames) => {
         const lossless = toolNames[1];
         const unhashed = buildToolName("mcp", "alpha", lossless, false);
         const lossyHashed = buildToolName("mcp", "alpha", toolNames[0], true);
@@ -1157,7 +1157,7 @@ describe("fuzz: ToolBridge deterministic active & payload ordering (#278)", () =
     const { bridge } = makeOrderingBridge();
     await bridge.refreshTools("srv", makeStaticToolClient(["alpha", "beta", "gamma"]));
 
-    fc.assert(
+    await fc.assert(
       fc.property(fc.jsonValue(), (raw) => {
         const snapshot = JSON.stringify(raw);
         const once = bridge.orderPayloadTools(raw);
@@ -1183,7 +1183,7 @@ describe("fuzz: ToolBridge deterministic active & payload ordering (#278)", () =
     );
 
     await fc.assert(
-      fc.asyncProperty(
+      fc.property(
         serverSpecsArb,
         foreignArb,
         fc.nat(),
@@ -1502,8 +1502,8 @@ describe("fuzz: ToolBridge deterministic active & payload ordering (#278)", () =
 // ─── Suite 7: stripJsonComments & parseRegisteredServerConfig ─────────────────
 
 describe("fuzz: stripJsonComments & parseRegisteredServerConfig", () => {
-  it("stripJsonComments preserves standard JSON unchanged and roundtrips with JSON.parse", () => {
-    fc.assert(
+  it("stripJsonComments preserves standard JSON unchanged and roundtrips with JSON.parse", async () => {
+    await fc.assert(
       fc.property(fc.json(), (json) => {
         const stripped = stripJsonComments(json);
         assert.deepEqual(JSON.parse(stripped), JSON.parse(json));
@@ -1512,8 +1512,8 @@ describe("fuzz: stripJsonComments & parseRegisteredServerConfig", () => {
     );
   });
 
-  it("stripJsonComments ignores one leading UTF-8 BOM without changing the document", () => {
-    fc.assert(
+  it("stripJsonComments ignores one leading UTF-8 BOM without changing the document", async () => {
+    await fc.assert(
       fc.property(fc.json(), (json) => {
         const expected = JSON.parse(json) as unknown;
         assert.deepEqual(JSON.parse(stripJsonComments(`\uFEFF${json}`)), expected);
@@ -1525,8 +1525,8 @@ describe("fuzz: stripJsonComments & parseRegisteredServerConfig", () => {
     );
   });
 
-  it("stripJsonComments strictly preserves newline counts across arbitrary strings", () => {
-    fc.assert(
+  it("stripJsonComments strictly preserves newline counts across arbitrary strings", async () => {
+    await fc.assert(
       fc.property(arbitraryString, (text) => {
         const stripped = stripJsonComments(text);
         const originalLines = text.split("\n").length;
@@ -1541,8 +1541,8 @@ describe("fuzz: stripJsonComments & parseRegisteredServerConfig", () => {
     );
   });
 
-  it("stripJsonComments preserves string literals containing comment delimiters verbatim", () => {
-    fc.assert(
+  it("stripJsonComments preserves string literals containing comment delimiters verbatim", async () => {
+    await fc.assert(
       fc.property(fc.string({ unit: "grapheme-ascii" }), (val) => {
         const withFakeComments = `prefix // not a comment /* still not */ suffix: ${val}`;
         const jsonDoc = JSON.stringify({ key: withFakeComments });
@@ -1554,8 +1554,8 @@ describe("fuzz: stripJsonComments & parseRegisteredServerConfig", () => {
     );
   });
 
-  it("stripJsonComments leaves unterminated block comments intact", () => {
-    fc.assert(
+  it("stripJsonComments leaves unterminated block comments intact", async () => {
+    await fc.assert(
       fc.property(fc.string({ unit: "grapheme-ascii" }), (body) => {
         // Ensure body does not contain block comment terminator
         const safeBody = body.replace(/\*\//g, "");
@@ -1570,14 +1570,14 @@ describe("fuzz: stripJsonComments & parseRegisteredServerConfig", () => {
     );
   });
 
-  it("parseRegisteredServerConfig accepts valid server configs and enforces invariants", () => {
+  it("parseRegisteredServerConfig accepts valid server configs and enforces invariants", async () => {
     const validStdio = fc.record({
       command: fc.stringMatching(/^[a-zA-Z0-9_\-./]+$/).filter((s) => s.length > 0),
       args: fc.array(fc.stringMatching(/^[a-zA-Z0-9_\-./]+$/)),
       transport: fc.constant("stdio" as const),
     });
 
-    fc.assert(
+    await fc.assert(
       fc.property(validStdio, (raw) => {
         const parsed = parseRegisteredServerConfig("test-server", raw);
         assert.equal(parsed.transport, "stdio");
@@ -1589,7 +1589,7 @@ describe("fuzz: stripJsonComments & parseRegisteredServerConfig", () => {
     );
   });
 
-  it("parseRegisteredServerConfig rejects invalid configs with McpError(code: 'config')", () => {
+  it("parseRegisteredServerConfig rejects invalid configs with McpError(code: 'config')", async () => {
     // Generate configs violating invariant: stdio with auth, or sse without url
     const invalidConfig = fc.oneof(
       fc.constant({ transport: "stdio", command: "node", auth: { type: "oauth" } }),
@@ -1598,7 +1598,7 @@ describe("fuzz: stripJsonComments & parseRegisteredServerConfig", () => {
       fc.constant({ transport: "stdio", requestTimeoutMs: -1 }), // negative timeout
     );
 
-    fc.assert(
+    await fc.assert(
       fc.property(invalidConfig, (raw) => {
         assert.throws(
           () => parseRegisteredServerConfig("bad-server", raw),
@@ -1629,7 +1629,7 @@ function normalizedHeaderValue(value: string | null): string | null {
 describe("fuzz: createHeadersFetch & discoverManualAuthChallenge", () => {
   it("createHeadersFetch merges headers with per-request overrides and preserves base headers", async () => {
     await fc.assert(
-      fc.asyncProperty(
+      fc.property(
         fc.dictionary(arbitraryHeaderKey, arbitraryHeaderValue, { maxKeys: 10 }),
         fc.dictionary(arbitraryHeaderKey, arbitraryHeaderValue, { maxKeys: 10 }),
         async (base, req) => {
@@ -1681,7 +1681,7 @@ describe("fuzz: createHeadersFetch & discoverManualAuthChallenge", () => {
       .filter((s) => s !== 401 && s !== 403 && s !== 405);
 
     await fc.assert(
-      fc.asyncProperty(non401Or403Status, arbitraryHeaderValue, async (status, wwwAuth) => {
+      fc.property(non401Or403Status, arbitraryHeaderValue, async (status, wwwAuth) => {
         const fakeFetch: typeof fetch = async () => {
           return new Response(null, {
             status,
@@ -1700,7 +1700,7 @@ describe("fuzz: createHeadersFetch & discoverManualAuthChallenge", () => {
 
   it("discoverManualAuthChallenge validates and returns structured challenge fields from WWW-Authenticate", async () => {
     await fc.assert(
-      fc.asyncProperty(
+      fc.property(
         arbitraryHeaderValue,
         fc.constantFrom(401, 403),
         async (wwwAuth, status) => {
@@ -1756,7 +1756,7 @@ describe("fuzz: createHeadersFetch & discoverManualAuthChallenge", () => {
     const validScope = fc.stringMatching(/^[a-zA-Z0-9_\-. ]{1,32}$/);
 
     await fc.assert(
-      fc.asyncProperty(validUrlPath, validScope, async (path, scope) => {
+      fc.property(validUrlPath, validScope, async (path, scope) => {
         const expectedUrl = `https://auth.example.com${path}`;
         const header = `Bearer resource_metadata="${expectedUrl}", scope="${scope}"`;
 
@@ -1916,8 +1916,8 @@ const credentialCarriers: Array<fc.Arbitrary<{ text: string; secret: string; exp
 ];
 
 describe("fuzz: redactSecrets", () => {
-  it("is idempotent on all inputs", () => {
-    fc.assert(
+  it("is idempotent on all inputs", async () => {
+    await fc.assert(
       fc.property(arbitraryString, (text) => {
         const once = redactSecrets(text);
         assert.equal(redactSecrets(once), once, "Redacting twice must yield the exact same string");
@@ -1926,8 +1926,8 @@ describe("fuzz: redactSecrets", () => {
     );
   });
 
-  it("is idempotent on the credential carriers too", () => {
-    fc.assert(
+  it("is idempotent on the credential carriers too", async () => {
+    await fc.assert(
       fc.property(fc.oneof(...credentialCarriers), ({ text }) => {
         const once = redactSecrets(text);
         assert.equal(redactSecrets(once), once, `Redacting twice changed ${JSON.stringify(text)}`);
@@ -1936,8 +1936,8 @@ describe("fuzz: redactSecrets", () => {
     );
   });
 
-  it("always masks the full generated credential in a generated carrier without eating surrounding syntax", () => {
-    fc.assert(
+  it("always masks the full generated credential in a generated carrier without eating surrounding syntax", async () => {
+    await fc.assert(
       fc.property(fc.oneof(...credentialCarriers), ({ text, secret, expected }) => {
         const redacted = redactSecrets(text);
         assert.ok(
@@ -1950,8 +1950,8 @@ describe("fuzz: redactSecrets", () => {
     );
   });
 
-  it("stays idempotent after post-redaction length capping across arbitrary cut points", () => {
-    fc.assert(
+  it("stays idempotent after post-redaction length capping across arbitrary cut points", async () => {
+    await fc.assert(
       fc.property(
         fc.oneof(arbitraryString, fc.oneof(...credentialCarriers).map((entry) => entry.text)),
         fc.integer({ min: 1, max: 80 }),
@@ -1978,8 +1978,8 @@ describe("fuzz: resource bridge & /mcp:resources", () => {
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
 
-  it("parseResourceArguments round-trips configured server names (including spaces) and URIs", () => {
-    fc.assert(
+  it("parseResourceArguments round-trips configured server names (including spaces) and URIs", async () => {
+    await fc.assert(
       fc.property(trimmedToken, trimmedToken, (server, uri) => {
         assert.deepEqual(parseResourceArguments(`  ${server}  `, [server]), { server, uri: "" });
         assert.deepEqual(parseResourceArguments(`  ${server}   ${uri}  `, [server]), { server, uri });
@@ -1988,8 +1988,8 @@ describe("fuzz: resource bridge & /mcp:resources", () => {
     );
   });
 
-  it("convertResourceContents preserves arbitrary string text (including empty string) and never throws on arbitrary items", () => {
-    fc.assert(
+  it("convertResourceContents preserves arbitrary string text (including empty string) and never throws on arbitrary items", async () => {
+    await fc.assert(
       fc.property(fc.array(fc.anything(), { maxLength: 20 }), arbitraryString, (items, text) => {
         const converted = convertResourceContents([...items, { uri: "mock://t", text }]);
         assert.equal(converted.length, items.length + 1);
@@ -1999,14 +1999,14 @@ describe("fuzz: resource bridge & /mcp:resources", () => {
     );
   });
 
-  it("formatResourceCatalog strips C0/C1/ESC control characters and caps output at 52 lines", () => {
+  it("formatResourceCatalog strips C0/C1/ESC control characters and caps output at 52 lines", async () => {
     const resourceArb = fc.record({
       uri: arbitraryString,
       name: arbitraryString,
       description: fc.option(arbitraryString, { nil: undefined }),
       mimeType: fc.option(arbitraryString, { nil: undefined }),
     });
-    fc.assert(
+    await fc.assert(
       fc.property(
         arbitraryString,
         fc.array(resourceArb, { maxLength: 80 }),
@@ -2023,7 +2023,7 @@ describe("fuzz: resource bridge & /mcp:resources", () => {
     );
   });
 
-  it("convertMcpContent matches convertResourceContents for embedded resources and formats arbitrary resource_link blocks without throwing", () => {
+  it("convertMcpContent matches convertResourceContents for embedded resources and formats arbitrary resource_link blocks without throwing", async () => {
     const resourcePayloadArb = fc.record(
       {
         uri: fc.anything(),
@@ -2046,7 +2046,7 @@ describe("fuzz: resource bridge & /mcp:resources", () => {
       { requiredKeys: ["type"] },
     );
 
-    fc.assert(
+    await fc.assert(
       fc.property(resourcePayloadArb, resourceLinkArb, (resource, link) => {
         const [embeddedOut, linkOut] = convertMcpContent([
           { type: "resource", resource },
@@ -2064,7 +2064,7 @@ describe("fuzz: resource bridge & /mcp:resources", () => {
     );
   });
 
-  it("convertMcpContent and convertResourceContents never throw on arbitrary image blocks/blobs and only emit atob-safe base64 + canonical raster MIME", () => {
+  it("convertMcpContent and convertResourceContents never throw on arbitrary image blocks/blobs and only emit atob-safe base64 + canonical raster MIME", async () => {
     const supportedRasterMimes = new Set([
       "image/png",
       "image/jpeg",
@@ -2123,7 +2123,7 @@ describe("fuzz: resource bridge & /mcp:resources", () => {
       }
     };
 
-    fc.assert(
+    await fc.assert(
       fc.property(imageBlockArb, blobResourceArb, (block, blobResource) => {
         const [toolOut, embeddedOut] = convertMcpContent([block, { type: "resource", resource: blobResource }]);
         const [resourceOut] = convertResourceContents([blobResource]);
@@ -2136,8 +2136,8 @@ describe("fuzz: resource bridge & /mcp:resources", () => {
     );
   });
 
-  it("sanitizeServerInstructions strips controls, masks credentials, bounds to <= 500 chars, and is idempotent", () => {
-    fc.assert(
+  it("sanitizeServerInstructions strips controls, masks credentials, bounds to <= 500 chars, and is idempotent", async () => {
+    await fc.assert(
       fc.property(
         arbitraryString,
         fc.oneof(...credentialCarriers),
@@ -2164,7 +2164,7 @@ describe("fuzz: resource bridge & /mcp:resources", () => {
     );
   });
 
-  it("formatProgressText strips controls, masks credentials, trims padding before the 200-char bound, and is idempotent", () => {
+  it("formatProgressText strips controls, masks credentials, trims padding before the 200-char bound, and is idempotent", async () => {
     const paddedMessageArb = fc.oneof(
       arbitraryString,
       fc
@@ -2172,7 +2172,7 @@ describe("fuzz: resource bridge & /mcp:resources", () => {
         .map(([spaces, body]) => `${" ".repeat(spaces)}${body}\n`),
     );
 
-    fc.assert(
+    await fc.assert(
       fc.property(
         fc.double(),
         fc.option(fc.double(), { nil: undefined }),
@@ -2226,7 +2226,7 @@ describe("fuzz: createTransport batch message ordering (#300)", () => {
     const waveArb = fc.array(frameArb, { minLength: 1, maxLength: 8 });
 
     await fc.assert(
-      fc.asyncProperty(
+      fc.property(
         fc.array(waveArb, { minLength: 1, maxLength: 3 }),
         throwModeArb,
         fc.constantFrom("none" as const, "same-turn" as const, "cross-tick" as const),
@@ -2429,10 +2429,10 @@ describe("fuzz: describeError", () => {
     }
   }
 
-  it("never throws on hostile JS values and always produces single-line JSONL via buildLogEntry", () => {
+  it("never throws on hostile JS values and always produces single-line JSONL via buildLogEntry", async () => {
     const fixedTs = new Date("2026-01-01T00:00:00.000Z");
 
-    fc.assert(
+    await fc.assert(
       fc.property(arbitraryHostileSpec, (spec) => {
         const thrown = materializeHostileValue(spec);
         const { kind, message } = describeError(thrown);
@@ -2462,11 +2462,11 @@ describe("fuzz: describeError", () => {
     );
   });
 
-  it("redacts secrets and strips escapes in mutated Error.name and McpError.code", () => {
+  it("redacts secrets and strips escapes in mutated Error.name and McpError.code", async () => {
     const secretToken = fc.stringMatching(/^[A-Za-z0-9_-]{12,32}$/);
     const ansiNoise = fc.constantFrom("\x1b[31m", "\x1b]0;title\x07", "\r\n", "\x00");
 
-    fc.assert(
+    await fc.assert(
       fc.property(secretToken, ansiNoise, fc.boolean(), (secret, noise, useMcpError) => {
         const carrier = `Bearer ${secret}${noise}Suffix`;
         const err = useMcpError
@@ -2618,7 +2618,7 @@ describe("fuzz: openBrowser & browserOpenCommand", () => {
     });
 
     await fc.assert(
-      fc.asyncProperty(
+      fc.property(
         arbitraryCandidateSpec,
         arbitraryPlatform,
         arbitraryServerName,
@@ -2684,7 +2684,7 @@ describe("fuzz: openBrowser & browserOpenCommand", () => {
     const arbitraryPlatform = fc.constantFrom<NodeJS.Platform>("darwin", "win32", "linux", "freebsd");
 
     await fc.assert(
-      fc.asyncProperty(arbitraryValidUrlString, arbitraryPlatform, async (rawUrl, platform) => {
+      fc.property(arbitraryValidUrlString, arbitraryPlatform, async (rawUrl, platform) => {
         let openedArgs: readonly string[] = [];
         const child = new FuzzBrowserChild();
 
@@ -2742,7 +2742,7 @@ describe("fuzz: openBrowser & browserOpenCommand", () => {
 
     try {
       await fc.assert(
-        fc.asyncProperty(unsafePrefix, secretToken, async (prefix, secret) => {
+        fc.property(unsafePrefix, secretToken, async (prefix, secret) => {
           const unsafeWithSecrets = `${prefix}?state=${secret}&code_challenge=${secret}&client_secret=${secret}`;
           let spawned = false;
           await assert.rejects(
@@ -2834,7 +2834,7 @@ describe("fuzz: ToolBridge activates exactly the tools whose exposure is direct"
 
   it("derives the active set from exposure alone, for any tool set and override map", async () => {
     await fc.assert(
-      fc.asyncProperty(graphArb(), async ({ toolNames, serverExposure, overrides, collision }) => {
+      fc.property(graphArb(), async ({ toolNames, serverExposure, overrides, collision }) => {
         const firstTool = toolNames[0]!; // the arbitrary guarantees at least one tool
         const collisionEntries: Array<readonly [string, Exposure]> = [
           [`*${firstTool}*`, collision[0]],
@@ -2922,7 +2922,7 @@ describe("fuzz: ToolBridge activates exactly the tools whose exposure is direct"
 // ─── Suite 18: renderMcpServersSection, buildMcpResultSchema, buildMcpScriptResult (#257) ──
 
 describe("fuzz: renderMcpServersSection, buildMcpResultSchema, and buildMcpScriptResult (#257)", () => {
-  it("renderMcpServersSection stays within budget, strips escapes/secrets, and is order-invariant", () => {
+  it("renderMcpServersSection stays within budget, strips escapes/secrets, and is order-invariant", async () => {
     const exposureArb = fc.constantFrom("direct" as const, "deferred" as const, "codemode" as const, "hidden" as const);
     const serverEntryArb = fc.record({
       name: arbitraryString.filter((s) => s.length > 0),
@@ -2938,7 +2938,7 @@ describe("fuzz: renderMcpServersSection, buildMcpResultSchema, and buildMcpScrip
     });
     const secretValArb = fc.stringMatching(/^[A-Za-z0-9]{10,20}$/);
 
-    fc.assert(
+    await fc.assert(
       fc.property(
         uniqueServersArb,
         fc.option(
@@ -2989,8 +2989,8 @@ describe("fuzz: renderMcpServersSection, buildMcpResultSchema, and buildMcpScrip
     );
   });
 
-  it("buildMcpResultSchema and buildMcpScriptResult preserve immutability and JSON roundtrip invariants", () => {
-    fc.assert(
+  it("buildMcpResultSchema and buildMcpScriptResult preserve immutability and JSON roundtrip invariants", async () => {
+    await fc.assert(
       fc.property(
         fc.dictionary(fc.string(), fc.jsonValue(), { maxKeys: 8 }),
         fc.dictionary(fc.string(), fc.jsonValue(), { maxKeys: 8 }),
@@ -3021,7 +3021,7 @@ describe("fuzz: renderMcpServersSection, buildMcpResultSchema, and buildMcpScrip
     );
   });
 
-  it("resolveServerNamespaceIds is order-invariant, codemode-disjoint, and matches renderMcpServersSection", () => {
+  it("resolveServerNamespaceIds is order-invariant, codemode-disjoint, and matches renderMcpServersSection", async () => {
     const toCodemodeId = (raw: string): string => {
       let id = "";
       for (const ch of raw) {
@@ -3046,7 +3046,7 @@ describe("fuzz: renderMcpServersSection, buildMcpResultSchema, and buildMcpScrip
     );
     const peerListArb = fc.uniqueArray(collisionHeavyNameArb, { minLength: 1, maxLength: 12 });
 
-    fc.assert(
+    await fc.assert(
       fc.property(prefixArb, peerListArb, (prefix, peers) => {
         const reversedPeers = [...peers].reverse();
         const resolvedByPeer = new Map(

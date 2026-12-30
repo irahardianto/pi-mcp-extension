@@ -4,7 +4,7 @@ import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "@earendil-works/pi-coding-agent";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import extension from "../src/index.js";
 import { hasNoMcpFlag } from "../src/commands.js";
 import { getDebugLog, setDebugLog } from "../src/debug-log.js";
@@ -126,9 +126,9 @@ describe("hasNoMcpFlag", () => {
     });
   }
 
-  it("matches Pi's parseArgs().noMcp across randomized CLI token sequences", () => {
+  it("matches Pi's parseArgs().noMcp across randomized CLI token sequences", async () => {
     // WHY: Drift guard against future Pi upgrades adding or changing CLI flags.
-    fc.assert(
+    await fc.assert(
       fc.property(fc.array(fc.constantFrom(...PI_CLI_TOKENS), { maxLength: 12 }), (argv) => {
         assert.equal(hasNoMcpFlag(argv), Boolean(parseArgs([...argv]).noMcp));
       }),
