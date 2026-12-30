@@ -7,7 +7,7 @@ import type {
   ExtensionCommandContext,
 } from "@earendil-works/pi-coding-agent";
 import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { parseBuiltinMcpAction } from "./builtin-mcp.js";
+import { builtinMcpActionCompletions, parseBuiltinMcpAction } from "./builtin-mcp.js";
 import type { BuiltinMcpSetup } from "./builtin-mcp-setup.js";
 import {
   authArgumentCompletions,
@@ -416,9 +416,6 @@ export function registerCommands(pi: ExtensionAPI, deps: RegisterCommandsDeps): 
   pi.registerCommand("mcp:builtin", {
     description: "Turn Pi's built-in MCP on or off in global settings. Usage: /mcp:builtin <enable|disable>",
     handler: (args, ctx) => handleMcpBuiltin(args, ctx, builtinMcp),
-    getArgumentCompletions: (prefix) =>
-      ["enable", "disable"]
-        .filter((action) => action.startsWith(prefix.trim()))
-        .map((action) => ({ value: action, label: action })),
+    getArgumentCompletions: (prefix) => builtinMcpActionCompletions(prefix),
   });
 }

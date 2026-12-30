@@ -45,6 +45,7 @@ import {
   collectConfiguredExposures,
   collectRequiredDiscoveryExposures,
 } from "./tool-exposure.js";
+import { formatErrorMessage } from "./startup-auth.js";
 
 export {
   startupAuthNowOption,
@@ -94,6 +95,21 @@ export default async function (
     stopCallbackServer: () => callbackServer.stop(),
   });
   const seenDiscoveryWarnings = new Set<string>();
+  // WHY: registerMcpServer is how this extension detects a Pi that also ships builtin:mcp.
+  const builtinMcp =
+    typeof pi.registerMcpServer === "function"
+      ? new BuiltinMcpSetup(
+          createBuiltinMcpSetupDeps(paths.settingsDir ?? agentDir(), () =>
+            isBuiltinMcpInstalledGlobally(pi),
+          ),
+        )
+      : undefined;
+  let acceptedBuiltinSignal: AbortSignal | undefined;
+  const takeAcceptedBuiltinSignal = (): AbortSignal | undefined => {
+    const next = acceptedBuiltinSignal;
+    acceptedBuiltinSignal = undefined;
+    return next;
+  };
   const lifecycle: SessionLifecycle = new SessionLifecycle({
     pi,
     globalConfigPath: paths.globalConfigPath,
@@ -102,9 +118,14 @@ export default async function (
     coordinator,
     bridge,
     resources,
-    onSessionStart: () => {
+    onSessionStart: (event?: unknown) => {
       bridge.clearPreTreeSnapshot();
       seenDiscoveryWarnings.clear();
+      if ((event as { reason?: unknown } | undefined)?.reason === "startup") {
+        acceptedBuiltinSignal = builtinMcp?.beginSession();
+      } else {
+        builtinMcp?.endSession();
+      }
     },
   });
 
@@ -181,24 +202,24 @@ export default async function (
   resources.setSessionExpiredCallback(handleSessionExpired);
 
   // ── 3. Session lifecycle ──────────────────────────────────────────────────
-  // WHY: registerMcpServer is how this extension detects a Pi that also ships builtin:mcp.
-  const builtinMcp =
-    typeof pi.registerMcpServer === "function"
-      ? new BuiltinMcpSetup(
-          createBuiltinMcpSetupDeps(
-            paths.settingsDir ?? agentDir(),
-            () => pi.getCommands().find(({ name }) => name === "mcp:builtin")?.sourceInfo.scope === "user",
-          ),
-        )
-      : undefined;
   pi.on("session_start", async (event, ctx: ExtensionContext) => {
-    const signal = event?.reason === "startup" ? builtinMcp?.beginSession() : undefined;
-    await lifecycle.handleSessionStart(ctx, event);
-    if (!signal) return;
+    acceptedBuiltinSignal = undefined;
+    const started = lifecycle.handleSessionStart(ctx, event);
+    const signal = takeAcceptedBuiltinSignal();
+    await started;
+    if (!signal || signal.aborted) return;
     // WHY: Pi's TUI shows one extension dialog at a time and never settles a displaced one. Awaiting
     // the offer keeps it apart from other extensions' startup dialogs, and it gives way to sign-ins.
     // RPC has no such slot and reads replies only after startup, so awaiting there would deadlock.
-    const offer = coordinator.runIfAuthIdle(signal, async (idle) => builtinMcp?.offer(ctx, idle));
+    const offer = coordinator
+      .runIfAuthIdle(signal, async (idle) => builtinMcp?.offer(ctx, idle))
+      .catch((err: unknown) => {
+        reportDiagnostic({
+          level: "warn",
+          event: "builtin_mcp.setup_failed",
+          message: `Could not set up Pi's built-in MCP: ${formatErrorMessage(err)}`,
+        });
+      });
     if (ctx.mode === "tui") await offer;
   });
   // Connect or disconnect MCP servers registered dynamically via pi.registerMcpServer().
@@ -317,6 +338,15 @@ function syncMcpServersPromptSection(
   } else {
     delete sections[MCP_SERVERS_SECTION];
   }
+}
+
+function isBuiltinMcpInstalledGlobally(pi: ExtensionAPI): boolean {
+  const commands = (pi as { getCommands?: ExtensionAPI["getCommands"] }).getCommands?.();
+  if (!Array.isArray(commands)) return false;
+  const command = commands.find(
+    (entry) => entry.name === "mcp:builtin" && entry.source === "extension",
+  );
+  return (command?.sourceInfo as { scope?: unknown } | undefined)?.scope === "user";
 }
 
 function isClientActive(

@@ -20,7 +20,7 @@ Server-name arguments provide tab autocomplete from configured MCP servers. `/mc
 
 ### Pi's built-in MCP
 
-When this extension is installed globally and `extensions` in the global `settings.json` has no `builtin:mcp` entry and no `!` glob, each launch with a UI (TUI or RPC) asks whether to disable Pi's built-in MCP. OAuth prompts come first: if one is waiting or arrives, the question is left for the next launch. It never asks in print or JSON mode, for one-run `pi -e` installs, or for project installs. `settings.json` changes only if you accept. "Keep as-is" is remembered in `<agentDir>/pi-mcp-builtin-prompt-dismissed`. While the global setting is undecided, `/mcp` ends with a one-line hint.
+When this extension is installed globally and `extensions` in the global `settings.json` has no `builtin:mcp` entry and no `!` exclude glob matching `builtin:mcp`, each launch with a UI (TUI or RPC) asks whether to disable Pi's built-in MCP. OAuth prompts come first: if one is waiting or arrives, the question is left for the next launch. It never asks in print or JSON mode, for one-run `pi -e` installs, or for project installs. `settings.json` changes only if you accept. "Keep as-is" is remembered in `<agentDir>/pi-mcp-builtin-prompt-dismissed`. While the global setting is undecided, `/mcp` ends with a one-line hint.
 
 ## Agent Tools
 

@@ -113,3 +113,31 @@ export function promptStartupAuth(
       );
   });
 }
+
+/** Single-slot optional dialog controller that yields to any queued or arriving authorization. */
+export class OptionalDialogSlot {
+  private active: AbortController | undefined;
+
+  abort(): void {
+    this.active?.abort();
+    this.active = undefined;
+  }
+
+  async runIfIdle(
+    authQueue: Promise<void>,
+    signal: AbortSignal,
+    show: (signal: AbortSignal) => Promise<void>,
+  ): Promise<void> {
+    if (signal.aborted) return;
+    this.abort();
+    const controller = new AbortController();
+    this.active = controller;
+    const combined = AbortSignal.any([signal, controller.signal]);
+    try {
+      const busy = (await Promise.race([authQueue, Promise.resolve("busy")])) === "busy";
+      if (!busy && !combined.aborted) await show(combined);
+    } finally {
+      if (this.active === controller) this.active = undefined;
+    }
+  }
+}

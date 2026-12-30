@@ -71,7 +71,7 @@ export interface SessionLifecycleDeps {
   coordinator: ConnectionCoordinator;
   bridge: ToolBridge;
   resources: ResourceBridge;
-  onSessionStart?: (() => void) | undefined;
+  onSessionStart?: ((event?: unknown) => void) | undefined;
 }
 
 function isEventObject(event: unknown): event is object {
@@ -346,7 +346,7 @@ export class SessionLifecycle {
       return;
     }
     this.lastSessionStartEvent = isEventObject(event) ? event : undefined;
-    this.deps.onSessionStart?.();
+    this.deps.onSessionStart?.(event);
 
     // WHY: a queued reconcile or earlier startup belongs to the session that started it;
     // marking the session inactive, bumping the epoch, stopping any in-flight eager starts,

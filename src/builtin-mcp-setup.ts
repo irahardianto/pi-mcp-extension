@@ -4,7 +4,7 @@
  */
 
 import { existsSync } from "node:fs";
-import { writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { z } from "zod";
@@ -19,6 +19,10 @@ const disabledMessage =
   "pi-mcp: Pi's built-in MCP is disabled in settings.json. Run /reload to apply. To restore it, run /mcp:builtin enable.";
 const DISMISSED_MARKER = "pi-mcp-builtin-prompt-dismissed";
 const globalSettingsSchema = z.looseObject({ extensions: z.array(z.string()).default([]) });
+
+function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((value, index) => value === b[index]);
+}
 
 export interface BuiltinMcpSetupDeps {
   readExtensions: () => Promise<string[]>;
@@ -61,14 +65,17 @@ export function createBuiltinMcpSetupDeps(
       // WHY: Pi replaces the whole array on save, so patch a fresh read, not one from before a dialog.
       const { settings, extensions, assertNoErrors } = await openSettings(dir);
       const next = patch(extensions);
-      const changed = next.join("\n") !== extensions.join("\n");
+      const changed = !sameStringArray(next, extensions);
       if (changed) settings.setExtensionPaths(next);
       await settings.flush();
       assertNoErrors();
       return changed;
     },
     isDismissed: () => existsSync(marker),
-    dismiss: () => writeFile(marker, ""),
+    dismiss: async () => {
+      await mkdir(dir, { recursive: true });
+      await writeFile(marker, "");
+    },
   };
 }
 
@@ -85,6 +92,7 @@ export class BuiltinMcpSetup {
 
   endSession(): void {
     this.session?.abort();
+    this.session = undefined;
   }
 
   /** Whether the user has neither stated a preference nor dismissed the question. */
@@ -101,6 +109,22 @@ export class BuiltinMcpSetup {
       : "pi-mcp: Pi's built-in MCP is enabled in settings.json. It loads once pi-mcp-extension is removed.";
   }
 
+  private async applyChoice(
+    choice: string | undefined,
+    ctx: ExtensionContext,
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (choice === disableBuiltinOption) {
+      // WHY: The dialog can stay open for hours; a preference written meanwhile wins over it.
+      const changed = await this.deps.updateExtensions((current) =>
+        hasBuiltinMcpPreference(current) ? current : patchBuiltinMcp(current, "disable"),
+      );
+      if (changed && !signal.aborted) ctx.ui.notify(disabledMessage, "info");
+    } else if (choice === keepBuiltinOption) {
+      await this.deps.dismiss();
+    }
+  }
+
   /** Ask once per launch; closing the dialog changes nothing. */
   async offer(ctx: ExtensionContext, signal: AbortSignal): Promise<void> {
     // WHY: Pi's ctx throws once its session is replaced, so look at the signal first.
@@ -112,14 +136,7 @@ export class BuiltinMcpSetup {
         [disableBuiltinOption, keepBuiltinOption],
         { signal },
       );
-      if (choice === disableBuiltinOption) {
-        // WHY: The dialog can stay open for hours; a preference written meanwhile wins over it.
-        const changed = await this.deps.updateExtensions((current) =>
-          hasBuiltinMcpPreference(current) ? current : patchBuiltinMcp(current, "disable"),
-        );
-        if (changed) ctx.ui.notify(disabledMessage, "info");
-      }
-      if (choice === keepBuiltinOption) await this.deps.dismiss();
+      if (!signal.aborted) await this.applyChoice(choice, ctx, signal);
     } catch (err) {
       const message = `Could not set up Pi's built-in MCP: ${formatErrorMessage(err)}`;
       reportDiagnostic({ level: "warn", event: "builtin_mcp.setup_failed", message });
