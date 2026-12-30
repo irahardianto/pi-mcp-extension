@@ -864,7 +864,7 @@ describe("OAuth lock and state integration (real filesystem)", () => {
 
     const child = spawn(process.execPath, ["--import", "tsx/esm", "-e", childScript], {
       cwd: process.cwd(),
-      env: { ...process.env, TEST_AUTH_DIR: dir, TEST_SERVER_NAME: serverName },
+      env: { ...process.env, NODE_V8_COVERAGE: "", TEST_AUTH_DIR: dir, TEST_SERVER_NAME: serverName },
       stdio: ["ignore", "pipe", "pipe"],
     });
 

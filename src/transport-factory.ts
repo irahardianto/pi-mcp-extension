@@ -43,10 +43,17 @@ const sharedOAuthRefreshCoordinator = createOAuthRefreshCoordinator();
 
 function resolveEnv(extra?: Record<string, string>): Record<string, string> {
   // Build clean env: process.env may contain undefined values,
-  // child_process.spawn silently drops them, but let's be explicit
+  // child_process.spawn silently drops them, but let's be explicit.
+  // WHY: Node auto-propagates NODE_V8_COVERAGE whenever the key is absent from
+  // options.env; setting it to "" prevents spawned MCP server children from
+  // writing (or leaving truncated on SIGTERM/SIGKILL) V8 coverage JSON into the
+  // host process's coverage directory. An explicit config.env entry still wins.
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value !== undefined) env[key] = value;
+  }
+  if (env["NODE_V8_COVERAGE"]) {
+    env["NODE_V8_COVERAGE"] = "";
   }
   if (extra) {
     Object.assign(env, extra);

@@ -112,6 +112,41 @@ describe("createTransport stdio stderr wiring", () => {
     await transport.close();
     assert.deepEqual(lines, ["FATAL: Missing API_KEY"]);
   });
+
+  it("suppresses inherited NODE_V8_COVERAGE in stdio child env unless explicitly configured", () => {
+    const previous = process.env.NODE_V8_COVERAGE;
+    try {
+      delete process.env.NODE_V8_COVERAGE;
+      const unset = createTransport("srv-unset-cov", {
+        transport: "stdio",
+        command: process.execPath,
+        args: [],
+        lifecycle: "lazy",
+      }) as unknown as { _serverParams: { env?: Record<string, string> } };
+      assert.equal(unset._serverParams.env?.["NODE_V8_COVERAGE"], undefined);
+
+      process.env.NODE_V8_COVERAGE = "/tmp/host-v8-coverage";
+      const inherited = createTransport("srv-no-cov", {
+        transport: "stdio",
+        command: process.execPath,
+        args: [],
+        lifecycle: "lazy",
+      }) as unknown as { _serverParams: { env?: Record<string, string> } };
+      assert.equal(inherited._serverParams.env?.["NODE_V8_COVERAGE"], "");
+
+      const explicit = createTransport("srv-explicit-cov", {
+        transport: "stdio",
+        command: process.execPath,
+        args: [],
+        env: { NODE_V8_COVERAGE: "/tmp/custom-child-coverage" },
+        lifecycle: "lazy",
+      }) as unknown as { _serverParams: { env?: Record<string, string> } };
+      assert.equal(explicit._serverParams.env?.["NODE_V8_COVERAGE"], "/tmp/custom-child-coverage");
+    } finally {
+      if (previous === undefined) delete process.env.NODE_V8_COVERAGE;
+      else process.env.NODE_V8_COVERAGE = previous;
+    }
+  });
 });
 
 describe("createTransport with OAuth configured", () => {
