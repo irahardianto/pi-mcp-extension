@@ -14,6 +14,7 @@ import { McpError, AuthCancelledError, AuthRequiredError, type CancellationPhase
 import { shouldSkipInteractivePreStart } from "./auth-challenge.js";
 import {
   formatErrorMessage,
+  OptionalDialogSlot,
   promptStartupAuth,
   runAuthorizationWithLockStatus,
   startupAuthNowOption,
@@ -99,6 +100,7 @@ export class ConnectionCoordinator {
   private readonly declinedStartupAuth = new Set<string>();
   private readonly startupPromptControllers = new Map<string, AbortController>();
   private authQueue: Promise<void> = Promise.resolve();
+  private readonly optionalDialog = new OptionalDialogSlot();
   private activeStartupTurn: ActiveStartupTurn | null = null;
   private activeCtx: ExtensionContext | undefined;
 
@@ -131,6 +133,7 @@ export class ConnectionCoordinator {
     signal: AbortSignal,
     fn: () => Promise<void>,
   ): Promise<void> {
+    this.optionalDialog.abort();
     const previous = this.authQueue;
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -202,6 +205,7 @@ export class ConnectionCoordinator {
     const targetCtx = ctx ?? this.activeCtx;
     this.declinedStartupAuth.clear();
     targetCtx?.ui.setStatus?.("pi-mcp", undefined);
+    this.optionalDialog.abort();
     for (const controller of this.startupPromptControllers.values()) {
       controller.abort();
     }
@@ -238,6 +242,7 @@ export class ConnectionCoordinator {
     // /mcp:stop, /mcp:auth, or session teardown can cancel prompts that are still waiting in line.
     this.startupPromptControllers.set(name, promptController);
 
+    this.optionalDialog.abort();
     const previous = this.authQueue;
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -359,6 +364,11 @@ export class ConnectionCoordinator {
       // it is not reported as a bogus start failure.
       this._notifyStartupFailure(name, ctx, err);
     }
+  }
+
+  /** Show an optional dialog unless an authorization is running or queued; a later one aborts it. */
+  runIfAuthIdle(signal: AbortSignal, show: (signal: AbortSignal) => Promise<void>): Promise<void> {
+    return this.optionalDialog.runIfIdle(this.authQueue, signal, show);
   }
 
   async startEagerServers(

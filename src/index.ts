@@ -12,6 +12,7 @@ import type {
   ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import { join } from "node:path";
+import { BuiltinMcpSetup, createBuiltinMcpSetupDeps } from "./builtin-mcp-setup.js";
 import { agentDir } from "./config.js";
 import type { ConfigProvenance } from "./server-provenance.js";
 import {
@@ -44,6 +45,7 @@ import {
   collectConfiguredExposures,
   collectRequiredDiscoveryExposures,
 } from "./tool-exposure.js";
+import { formatErrorMessage } from "./startup-auth.js";
 
 export {
   startupAuthNowOption,
@@ -56,6 +58,7 @@ export default async function (
     bootstrapCwd?: string;
     globalConfigPath?: string;
     authStorageDir?: string;
+    settingsDir?: string;
     browserOpen?: (url: string) => void | Promise<void>;
     callbackServer?: CallbackServer;
     argv?: readonly string[];
@@ -92,6 +95,21 @@ export default async function (
     stopCallbackServer: () => callbackServer.stop(),
   });
   const seenDiscoveryWarnings = new Set<string>();
+  // WHY: registerMcpServer is how this extension detects a Pi that also ships builtin:mcp.
+  const builtinMcp =
+    typeof pi.registerMcpServer === "function"
+      ? new BuiltinMcpSetup(
+          createBuiltinMcpSetupDeps(paths.settingsDir ?? agentDir(), () =>
+            isBuiltinMcpInstalledGlobally(pi),
+          ),
+        )
+      : undefined;
+  let acceptedBuiltinSignal: AbortSignal | undefined;
+  const takeAcceptedBuiltinSignal = (): AbortSignal | undefined => {
+    const next = acceptedBuiltinSignal;
+    acceptedBuiltinSignal = undefined;
+    return next;
+  };
   const lifecycle: SessionLifecycle = new SessionLifecycle({
     pi,
     globalConfigPath: paths.globalConfigPath,
@@ -100,9 +118,14 @@ export default async function (
     coordinator,
     bridge,
     resources,
-    onSessionStart: () => {
+    onSessionStart: (event?: unknown) => {
       bridge.clearPreTreeSnapshot();
       seenDiscoveryWarnings.clear();
+      if ((event as { reason?: unknown } | undefined)?.reason === "startup") {
+        acceptedBuiltinSignal = builtinMcp?.beginSession();
+      } else {
+        builtinMcp?.endSession();
+      }
     },
   });
 
@@ -179,9 +202,26 @@ export default async function (
   resources.setSessionExpiredCallback(handleSessionExpired);
 
   // ── 3. Session lifecycle ──────────────────────────────────────────────────
-  pi.on("session_start", (event, ctx: ExtensionContext) =>
-    lifecycle.handleSessionStart(ctx, event),
-  );
+  pi.on("session_start", async (event, ctx: ExtensionContext) => {
+    acceptedBuiltinSignal = undefined;
+    const started = lifecycle.handleSessionStart(ctx, event);
+    const signal = takeAcceptedBuiltinSignal();
+    await started;
+    if (!signal || signal.aborted) return;
+    // WHY: Pi's TUI shows one extension dialog at a time and never settles a displaced one. Awaiting
+    // the offer keeps it apart from other extensions' startup dialogs, and it gives way to sign-ins.
+    // RPC has no such slot and reads replies only after startup, so awaiting there would deadlock.
+    const offer = coordinator
+      .runIfAuthIdle(signal, async (idle) => builtinMcp?.offer(ctx, idle))
+      .catch((err: unknown) => {
+        reportDiagnostic({
+          level: "warn",
+          event: "builtin_mcp.setup_failed",
+          message: `Could not set up Pi's built-in MCP: ${formatErrorMessage(err)}`,
+        });
+      });
+    if (ctx.mode === "tui") await offer;
+  });
   // Connect or disconnect MCP servers registered dynamically via pi.registerMcpServer().
   pi.on("mcp_servers_change", (event, ctx: ExtensionContext) =>
     lifecycle.handleServersChange(event, ctx),
@@ -214,6 +254,7 @@ export default async function (
 
   pi.on("session_shutdown", async (event, ctx: ExtensionContext) => {
     const isReload = event?.reason === "reload";
+    builtinMcp?.endSession();
     bridge.clearPreTreeSnapshot();
     bridge.setReloadShutdown(isReload);
     try {
@@ -228,7 +269,7 @@ export default async function (
 
   // ── 4. Slash commands ───────────────────────────────────────────────────
   const getProvenance = (): ConfigProvenance => lifecycle.getProvenance();
-  registerCommands(pi, { manager, coordinator, bridge, resources, getProvenance });
+  registerCommands(pi, { manager, coordinator, bridge, resources, getProvenance, builtinMcp });
 
   const authorize = (serverName: string, ctx: ExtensionContext, signal: AbortSignal, reset: boolean) =>
     runAuthorize(
@@ -297,6 +338,16 @@ function syncMcpServersPromptSection(
   } else {
     delete sections[MCP_SERVERS_SECTION];
   }
+}
+
+function isBuiltinMcpInstalledGlobally(pi: ExtensionAPI): boolean {
+  const commands = (pi as { getCommands?: ExtensionAPI["getCommands"] }).getCommands?.();
+  if (!Array.isArray(commands)) return false;
+  const command = (commands as readonly unknown[]).find((entry): entry is { sourceInfo?: { scope?: unknown } } => {
+    const candidate = entry as { name?: unknown; source?: unknown } | null | undefined;
+    return candidate?.name === "mcp:builtin" && candidate?.source === "extension";
+  });
+  return command?.sourceInfo?.scope === "user";
 }
 
 function isClientActive(
