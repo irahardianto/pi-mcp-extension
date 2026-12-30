@@ -106,8 +106,8 @@ flowchart TD
   `/reload`, `/tree` (including already-connected servers via `reconcileTreeBranch()`), and
   session resume without overwriting the transcript snapshot on idle reloads or clearing
   `_pendingToolNames` mid-batch before sibling eager, lazy, or `mcp_servers_change` servers
-  reconnect, and pruning any remaining narrowed names from both `pi.setActiveTools()` and
-  `event.systemPromptOptions.selectedTools` in `before_agent_start` (#343); `deferred` and `codemode` both register on Pi
+  reconnect, and flushing any remaining narrowed names via `pi.setActiveTools()` in
+  `before_agent_start` without mutating `event.systemPromptOptions.selectedTools` (#343); `deferred` and `codemode` both register on Pi
   as `deferred` so `codemode`'s own tool description never mutates mid-session with inlined
   MCP schemas, while reaching `codemode` (when `autoEnableCodemode !== false`) and
   `tool_search` tools are pre-activated at session start / server-config change across

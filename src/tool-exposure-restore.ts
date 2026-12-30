@@ -65,17 +65,6 @@ function sameOptionalStringSet(
   return sameStringSet(a, b);
 }
 
-function pruneToolsInPlace(tools: string[], removed: ReadonlySet<string>): void {
-  let write = 0;
-  for (const name of tools) {
-    if (!removed.has(name)) {
-      tools[write] = name;
-      write += 1;
-    }
-  }
-  tools.length = write;
-}
-
 function findLatestSnapshot(
   ctx: ExtensionContext | undefined,
 ): z.infer<typeof exposureSnapshotSchema> | undefined {
@@ -167,7 +156,7 @@ export class ToolExposureRestore {
     if (this.direct.has(name)) this.narrowed.add(name);
   }
 
-  flush(force = false, selectedTools?: string[]): void {
+  flush(force = false): void {
     if (this.isDeferred() || this.narrowed.size === 0) return;
     // WHY: Pi 1.3.0 clears every pending name on the first removal. Wait for sibling eager servers,
     // lazy servers, and late peer extensions unless a turn is about to start (`force = true`).
@@ -190,9 +179,6 @@ export class ToolExposureRestore {
       // now complete for any subsequent in-process reload while the persisted snapshot stays intact.
       for (const name of toDrop) this.direct.delete(name);
       this.previousActive = new Set(next);
-    }
-    if (selectedTools && toDrop.size > 0 && selectedTools.some((name) => toDrop.has(name))) {
-      pruneToolsInPlace(selectedTools, toDrop);
     }
     this.narrowed.clear();
   }

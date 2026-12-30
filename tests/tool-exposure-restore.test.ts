@@ -4,6 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it } from "node:test";
 import { fileURLToPath } from "node:url";
+import {
+  createAgentSession,
+  DefaultResourceLoader,
+  SessionManager,
+  SettingsManager,
+  type ExtensionFactory,
+} from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import extension from "../src/index.js";
 import { EXPOSURE_SNAPSHOT_ENTRY, ToolExposureRestore } from "../src/tool-exposure-restore.js";
 import type { McpExposure } from "../src/tool-exposure.js";
@@ -145,7 +153,7 @@ it("gates snapshot writes for 0 direct tools and Pi < 1.3.0 runtimes (#343)", ()
   assert.equal(branch.length, 0);
 });
 
-it("flushes narrowed tools before a turn and prunes edited systemPromptOptions.selectedTools (#343)", () => {
+it("flushes deferred narrowed tools when forced before a turn (#343)", () => {
   const branch: Entry[] = [
     {
       type: "custom",
@@ -166,11 +174,8 @@ it("flushes narrowed tools before a turn and prunes edited systemPromptOptions.s
   restore.finish();
   assert.deepEqual(mock.activeTools, ["read", "bash", "echo"]);
 
-  // Simulate an earlier before_agent_start handler removing "bash" from selectedTools directly.
-  const selectedTools = ["read", "echo"];
-  restore.flush(true, selectedTools);
+  restore.flush(true);
   assert.deepEqual(mock.activeTools, ["read", "bash"]);
-  assert.deepEqual(selectedTools, ["read"]);
 });
 
 it("defers a snapshot without an active list until the next turn and preserves deferral across reload (#343)", () => {
@@ -788,7 +793,7 @@ it("brackets parallel eager starts from mcp_servers_change so sibling pending se
   }
 });
 
-it("resets exposureRestore state on non-reload session_shutdown and updates edited selectedTools on before_agent_start (#343)", async () => {
+it("resets exposureRestore state on non-reload session_shutdown and leaves selectedTools untouched on before_agent_start (#343)", async () => {
   const dir = await mkdtemp(join(tmpdir(), "pi-mcp-reset-selected-"));
   const branch: Entry[] = [
     {
@@ -820,14 +825,15 @@ it("resets exposureRestore state on non-reload session_shutdown and updates edit
     await mock.events.get("session_start")({ reason: "resume" }, ctx);
     assert.ok(mock.activeTools.includes("mcp_alpha_echo"));
 
-    // Simulate an earlier before_agent_start handler removing "bash" from selectedTools.
-    const selectedTools = ["read", "tool_search", "mcp_alpha_echo"];
+    // Leaving event.systemPromptOptions.selectedTools untouched keeps Pi 1.3.0's live loadout
+    // (`pi.setActiveTools`) authoritative across all before_agent_start handlers.
+    const selectedTools = ["read", "bash", "tool_search", "mcp_alpha_echo"];
     await mock.events.get("before_agent_start")(
       { systemPromptOptions: { selectedTools, sections: {} } },
       ctx,
     );
     assert.ok(!mock.activeTools.includes("mcp_alpha_echo"));
-    assert.deepEqual(selectedTools, ["read", "tool_search"]);
+    assert.deepEqual(selectedTools, ["read", "bash", "tool_search", "mcp_alpha_echo"]);
 
     // Non-reload shutdown (new_session) resets restore state so a fresh empty branch does not carry
     // over stale narrowed/persisted entries.
@@ -841,6 +847,148 @@ it("resets exposureRestore state on non-reload session_shutdown and updates edit
     assert.ok(branchCountBeforeNew >= 1);
   } finally {
     await mock.events.get("session_shutdown")?.({ reason: "quit" }, ctx);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("preserves orderActiveTools and earlier/later setActiveTools in real Pi 1.3.0 _prepareRun() when flushing narrowed tools (#343)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-mcp-real-prepare-run-"));
+  const globalConfigPath = join(dir, "mcp.json");
+  await writeFile(
+    globalConfigPath,
+    JSON.stringify({
+      settings: { maxRetries: 0 },
+      mcpServers: {
+        alpha: {
+          command: "node",
+          args: MOCK_SERVER_ARGS,
+          lifecycle: "eager",
+          exposure: "deferred",
+        },
+      },
+    }),
+  );
+
+  const sessionManager = SessionManager.inMemory(dir);
+  const emptyParams = Type.Object({});
+  sessionManager.appendMessage({
+    role: "system",
+    content: "",
+    toolsAdded: [
+      "read",
+      "bash",
+      "edit",
+      "write",
+      "tool_search",
+      "mcp_alpha_echo",
+      "mcp_alpha_get_status",
+      "mcp_alpha_add",
+    ].map((name) => ({ name, description: name, parameters: emptyParams })),
+    timestamp: Date.now(),
+  });
+  sessionManager.appendCustomEntry(EXPOSURE_SNAPSHOT_ENTRY, {
+    direct: ["mcp_alpha_echo"],
+    // Include an unregistered peer tool so flushing mcp_alpha_echo is deferred until before_agent_start.
+    active: [
+      "read",
+      "bash",
+      "edit",
+      "write",
+      "tool_search",
+      "mcp_alpha_echo",
+      "mcp_alpha_get_status",
+      "mcp_alpha_add",
+      "missing_peer",
+    ],
+  });
+
+  const earlierExtension: ExtensionFactory = (pi) => {
+    pi.on("before_agent_start", () => {
+      // Remove "bash" via setActiveTools only, leaving event.systemPromptOptions.selectedTools untouched.
+      pi.setActiveTools(pi.getActiveTools().filter((name) => name !== "bash"));
+    });
+  };
+  const mcpExtension: ExtensionFactory = async (pi) => {
+    await extension(pi, { bootstrapCwd: dir, globalConfigPath });
+  };
+  const laterExtension: ExtensionFactory = (pi) => {
+    pi.registerTool({
+      name: "peer_late",
+      label: "peer_late",
+      description: "late peer tool",
+      exposure: "deferred",
+      parameters: emptyParams,
+      execute: async () => ({ content: [{ type: "text", text: "ok" }], details: undefined }),
+    });
+    pi.on("before_agent_start", () => {
+      const current = pi.getActiveTools();
+      if (!current.includes("peer_late")) {
+        pi.setActiveTools([...current, "peer_late"]);
+      }
+    });
+  };
+
+  const settingsManager = SettingsManager.inMemory();
+  const resourceLoader = new DefaultResourceLoader({
+    cwd: dir,
+    agentDir: join(dir, "agent"),
+    settingsManager,
+    noExtensions: true,
+    disabledBuiltinExtensions: ["mcp"],
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    noContextFiles: true,
+    extensionFactories: [earlierExtension, mcpExtension, laterExtension],
+  });
+  await resourceLoader.reload();
+
+  const { session } = await createAgentSession({
+    cwd: dir,
+    agentDir: join(dir, "agent"),
+    resourceLoader,
+    sessionManager,
+    settingsManager,
+    sessionStartEvent: { type: "session_start", reason: "resume" },
+  });
+
+  try {
+    await session.bindExtensions({});
+    // Before the turn starts, mcp_alpha_echo is still active because missing_peer kept flush deferred.
+    // Reorder MCP tools while idle so selectedToolsBefore itself has mcp_alpha_get_status before mcp_alpha_add.
+    const initialActive = session.getActiveToolNames();
+    assert.ok(initialActive.includes("bash"));
+    assert.ok(!initialActive.includes("peer_late"));
+    assert.ok(initialActive.includes("mcp_alpha_echo"), `expected deferred narrowing before turn: ${initialActive.join(", ")}`);
+    assert.ok(initialActive.includes("mcp_alpha_add"));
+    assert.ok(initialActive.includes("mcp_alpha_get_status"));
+    const nonMcp = initialActive.filter((name) => !name.startsWith("mcp_alpha_"));
+    session.setActiveToolsByName([...nonMcp, "mcp_alpha_echo", "mcp_alpha_get_status", "mcp_alpha_add"]);
+    assert.ok(
+      session.getActiveToolNames().indexOf("mcp_alpha_get_status") <
+        session.getActiveToolNames().indexOf("mcp_alpha_add"),
+    );
+
+    // Run real Pi 1.3.0 AgentSession._prepareRun() (no LLM network call).
+    await (
+      session as unknown as {
+        _prepareRun(trigger: { messageType: "user"; prompt: string }): Promise<unknown>;
+      }
+    )._prepareRun({ messageType: "user", prompt: "hello" });
+
+    const activeAfterPrepare = session.getActiveToolNames();
+    assert.ok(!activeAfterPrepare.includes("mcp_alpha_echo"), "narrowed previously-direct tool must be dropped");
+    assert.ok(!activeAfterPrepare.includes("bash"), "earlier before_agent_start setActiveTools() must not be reverted");
+    assert.ok(activeAfterPrepare.includes("peer_late"), "later before_agent_start setActiveTools() must not be ignored");
+    assert.ok(activeAfterPrepare.includes("mcp_alpha_add"), "search-loaded tool must be preserved");
+    assert.ok(activeAfterPrepare.includes("mcp_alpha_get_status"), "search-loaded tool must be preserved");
+    assert.ok(
+      activeAfterPrepare.indexOf("mcp_alpha_add") < activeAfterPrepare.indexOf("mcp_alpha_get_status"),
+      `bridge.orderActiveTools() must take effect in _prepareRun(): ${activeAfterPrepare.join(", ")}`,
+    );
+  } finally {
+    await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+    session.dispose();
     await rm(dir, { recursive: true, force: true });
   }
 });

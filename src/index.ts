@@ -243,7 +243,11 @@ export default async function (
   });
   pi.on("input", normalizeActiveTools);
   pi.on("before_agent_start", (event, ctx) => {
-    bridge.exposureRestore.flush(true, event?.systemPromptOptions?.selectedTools);
+    // WHY: update active tools via `pi.setActiveTools(...)` without mutating
+    // `event.systemPromptOptions.selectedTools` — in Pi 1.3.0 `_prepareRun()`, editing
+    // `selectedTools` flips `handlerEditedTools` and makes Pi ignore `bridge.orderActiveTools()`
+    // as well as earlier/later handlers' `pi.setActiveTools(...)` calls.
+    bridge.exposureRestore.flush(true);
     // WHY: a resume or reload without a turn must not overwrite the previous transcript's loadout.
     bridge.exposureRestore.save(ctx);
     bridge.clearPreTreeSnapshot();
