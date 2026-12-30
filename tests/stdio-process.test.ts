@@ -402,6 +402,7 @@ setInterval(() => {}, 1000);
       const transport = new StdioClientTransport({
         command: process.execPath,
         args: [wrapperScript],
+        env: { NODE_V8_COVERAGE: "" },
         stderr: "pipe",
       });
       const lines: string[] = [];
@@ -826,6 +827,7 @@ setInterval(() => {}, 1000);
       const { spawn } = await import("node:child_process");
       const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000);"], {
         stdio: "ignore",
+        env: { ...process.env, NODE_V8_COVERAGE: "" },
       });
       await new Promise<void>((resolve, reject) => {
         child.once("spawn", resolve);
@@ -1573,6 +1575,7 @@ describe("StdioExitGuard and sync tree cleanup (#336)", () => {
     const { spawn } = await import("node:child_process");
     const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000);"], {
       stdio: "ignore",
+      env: { ...process.env, NODE_V8_COVERAGE: "" },
     });
     await new Promise<void>((resolve, reject) => {
       child.once("spawn", resolve);
@@ -1682,6 +1685,7 @@ describe("StdioExitGuard and sync tree cleanup (#336)", () => {
     // Real live ChildProcess attaches the guard and untracks automatically on exit.
     const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 5000);"], {
       stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, NODE_V8_COVERAGE: "" },
     });
     await new Promise<void>((resolve, reject) => {
       child.once("spawn", resolve);
