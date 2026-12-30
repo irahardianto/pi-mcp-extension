@@ -20,7 +20,7 @@ import {
   keepBuiltinOption,
 } from "../src/builtin-mcp-setup.js";
 import { ConnectionCoordinator } from "../src/connection-coordinator.js";
-import { DebugLog, setDebugLog } from "../src/debug-log.js";
+import { DEBUG_LOG_FILE_NAME, DebugLog, setDebugLog } from "../src/debug-log.js";
 import { ServerManager } from "../src/server-manager.js";
 import { OptionalDialogSlot } from "../src/startup-auth.js";
 import { ToolBridge } from "../src/tool-bridge.js";
@@ -125,6 +125,8 @@ describe("builtin:mcp settings policy (#400)", () => {
       "!builtin:m*",
       "!builtin:???",
       "!builtin:{mcp,codemode}",
+      "!builtin:{l..n}cp",
+      "!builtin:{z..a}cp",
       "!builtin:[lm]cp",
       "!builtin:[^x]cp",
       "!builtin:[!x]cp",
@@ -142,12 +144,13 @@ describe("builtin:mcp settings policy (#400)", () => {
       "!builtin:?(x)mcp",
       "!builtin:@(mcp|codemode)",
     ]) {
-      assert.equal(hasBuiltinMcpPreference(["./a.ts", entry]), true, entry);
+      assert.equal(hasBuiltinMcpPreference(["./a.ts", entry], { isWindows: false }), true, entry);
     }
 
     for (const entry of [
       "-builtin:codemode",
       "./builtin:mcp-notes.ts",
+      "!./builtin:mcp",
       "!old.ts",
       "!./experimental/*.ts",
       "!*.draft.ts",
@@ -158,13 +161,22 @@ describe("builtin:mcp settings policy (#400)", () => {
       "!builtin:codemode*",
       "!builtin:tool-*",
       "!builtin:{codemode,tool-search}",
+      "!builtin:{a..l}cp",
       "!builtin:!(mcp)",
       "!builtin:@(codemode|tool-search)",
       "!",
       "!!",
       "!!builtin:mcp",
     ]) {
-      assert.equal(hasBuiltinMcpPreference(["./a.ts", entry]), false, entry);
+      assert.equal(hasBuiltinMcpPreference(["./a.ts", entry], { isWindows: false }), false, entry);
+    }
+
+    // Windows backslash path-separator normalization matches Pi's toPosixPath() before minimatch.
+    for (const entry of ["!**\\builtin:mcp", "!**\\builtin:*", "!**\\*", "-.\\builtin:mcp", "+.\\builtin:mcp"]) {
+      assert.equal(hasBuiltinMcpPreference([entry], { isWindows: true }), true, `win32 true: ${entry}`);
+    }
+    for (const entry of ["!.\\experimental\\*.ts", "!foo\\builtin:mcp", "!**\\*.test.ts", "!builtin\\:mcp"]) {
+      assert.equal(hasBuiltinMcpPreference([entry], { isWindows: true }), false, `win32 false: ${entry}`);
     }
 
     // Verify glob patterns stay aligned with Pi's real minimatch behavior on "builtin:mcp".
@@ -173,6 +185,8 @@ describe("builtin:mcp settings policy (#400)", () => {
       "builtin:m*",
       "builtin:???",
       "builtin:{mcp,codemode}",
+      "builtin:{l..n}cp",
+      "builtin:{a..l}cp",
       "builtin:[lm]cp",
       "*",
       "**",
@@ -181,6 +195,7 @@ describe("builtin:mcp settings policy (#400)", () => {
       "!old.ts",
       "!builtin:mcp",
       "builtin\\:mcp",
+      "./builtin:mcp",
       "./experimental/*.ts",
       "*.draft.ts",
       "**/*.test.ts",
@@ -190,14 +205,18 @@ describe("builtin:mcp settings policy (#400)", () => {
       "builtin:!(mcp)",
     ]) {
       assert.equal(
-        hasBuiltinMcpPreference([`!${glob}`]),
+        hasBuiltinMcpPreference([`!${glob}`], { isWindows: false }),
         minimatch("builtin:mcp", glob),
         `minimatch parity for !${glob}`,
       );
     }
 
-    // Excessive brace expansion fails closed as a preference without exponential blowup.
+    // Excessive brace expansion fails closed as a preference without exponential blowup,
+    // and deeply nested extglob repetition stays memoized and fast.
     assert.equal(hasBuiltinMcpPreference(["!{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}{a,b}"]), true);
+    let nested = "*";
+    for (let i = 0; i < 6; i++) nested = `+(${nested})y`;
+    assert.equal(hasBuiltinMcpPreference([`!+(${nested}|*)x`]), false);
   });
 
   it("writes one explicit entry, keeps the rest in order, and is idempotent", () => {
@@ -358,6 +377,36 @@ describe("builtin:mcp setup prompt (#400)", () => {
     await t.mock.events.get("session_start")({ reason: "new" }, t.ctx);
     assert.equal(signals[0]?.aborted, true, "non-startup session_start must abort the open prompt");
     assert.equal(signals.length, 1);
+    // Overlapping duplicate startup event (second arrives before the first finishes) also stays single.
+    const overlapping = await start(INSTALLED);
+    Object.assign(overlapping.ctx, { mode: "rpc" });
+    const overlapSignals: AbortSignal[] = [];
+    overlapping.ctx.ui.select = (_title, _options, dialog) =>
+      new Promise((resolve) => {
+        if (dialog?.signal) {
+          overlapSignals.push(dialog.signal);
+          dialog.signal.addEventListener("abort", () => resolve(undefined), { once: true });
+        }
+      });
+    const overlapEvent = { reason: "startup" };
+    await Promise.all([
+      overlapping.mock.events.get("session_start")(overlapEvent, overlapping.ctx),
+      overlapping.mock.events.get("session_start")(overlapEvent, overlapping.ctx),
+    ]);
+    await until(() => overlapSignals.length === 1, "single prompt for overlapping duplicate startup");
+    await new Promise(setImmediate);
+    assert.equal(overlapSignals.length, 1);
+    assert.equal(overlapSignals[0]?.aborted, false);
+    await overlapping.mock.events.get("session_shutdown")({}, overlapping.ctx);
+    assert.equal(overlapSignals[0]?.aborted, true);
+  });
+
+  it("creates missing agentDir and settings.json when choosing disable directly from the prompt", async () => {
+    const t = await start(undefined, { answer: disableBuiltinOption, settingsSubdir: "fresh-agent-dir" });
+    assert.equal(existsSync(t.dir), false);
+    await t.mock.events.get("session_start")({ reason: "startup" }, t.ctx);
+    assert.equal(t.asks.length, 1);
+    assert.deepEqual((await t.read()).extensions, ["-builtin:mcp"]);
   });
 
   it("does not call stale ctx.ui.notify or log setup_failed when aborted during updateExtensions or select", async () => {
@@ -422,8 +471,59 @@ describe("builtin:mcp setup prompt (#400)", () => {
     assert.equal(updated, false);
     assert.equal(dismissed, false);
 
+    // Case 3: select rejects with an error when signal aborts — treated as clean cancellation, not setup_failed.
+    const controller3 = new AbortController();
+    const rejectOnAbortCtx = createMockContext({
+      hasUI: true,
+      ui: {
+        notify: () => {
+          notifyCalls++;
+        },
+        select: (_title, _options, dialog) =>
+          new Promise((_resolve, reject) => {
+            dialog?.signal?.addEventListener("abort", () => reject(new Error("dialog cancelled")), { once: true });
+          }),
+      },
+    });
+    const pendingReject = setup2.offer(rejectOnAbortCtx, controller3.signal);
+    await new Promise(setImmediate);
+    controller3.abort();
+    await pendingReject;
+    assert.equal(notifyCalls, 0);
+
+    // Case 4: host select ignores { signal } and never settles — offer() still resolves on abort.
+    const controller4 = new AbortController();
+    const hangingSelectCtx = createMockContext({
+      hasUI: true,
+      ui: {
+        select: () => new Promise(() => {}),
+      },
+    });
+    const pendingHang = setup2.offer(hangingSelectCtx, controller4.signal);
+    await new Promise(setImmediate);
+    controller4.abort();
+    await pendingHang;
+
     await debugLog.flush();
-    assert.equal(existsSync(join(logDir, "pi-mcp.jsonl")), false);
+    assert.equal(existsSync(join(logDir, DEBUG_LOG_FILE_NAME)), false);
+
+    // Case 5: genuine failure while not aborted logs builtin_mcp.setup_failed and notifies the user.
+    const failureNotes: string[] = [];
+    const failingCtx = createMockContext({
+      hasUI: true,
+      ui: {
+        notify: (msg: string) => failureNotes.push(msg),
+        select: async () => {
+          throw new Error("dialog backend error");
+        },
+      },
+    });
+    await setup2.offer(failingCtx, new AbortController().signal);
+    assert.equal(failureNotes.length, 1);
+    assert.match(failureNotes[0] ?? "", /Could not set up Pi's built-in MCP: dialog backend error/);
+    await debugLog.flush();
+    const logContent = await readFile(join(logDir, DEBUG_LOG_FILE_NAME), "utf8");
+    assert.match(logContent, /"event":"builtin_mcp\.setup_failed"/);
   });
 
   it("aborts prior optional dialogs, clears slot on busy/completion, and aborts on coordinator.teardown()", async () => {
@@ -458,6 +558,16 @@ describe("builtin:mcp setup prompt (#400)", () => {
     });
     assert.equal(busyShowCalled, false);
     releaseQueue();
+
+    // Caller signal aborting during the authQueue microtask race must skip show cleanly.
+    const abortDuringRace = new AbortController();
+    let abortedShowCalled = false;
+    const raceRun = slot.runIfIdle(Promise.resolve(), abortDuringRace.signal, async () => {
+      abortedShowCalled = true;
+    });
+    abortDuringRace.abort();
+    await raceRun;
+    assert.equal(abortedShowCalled, false);
 
     // ConnectionCoordinator.teardown() must abort an active runIfAuthIdle dialog.
     const mock = createMockExtension();
@@ -495,10 +605,10 @@ describe("builtin:mcp setup prompt (#400)", () => {
     assert.deepEqual((await t.read()).extensions, ["+builtin:mcp", "./peer.ts"]);
   });
 
-  it("guards missing getCommands, missing sourceInfo, and non-extension mcp:builtin commands", async () => {
+  it("guards missing getCommands, missing sourceInfo, nullish entries, and non-extension mcp:builtin commands", async () => {
     const cases: StartOptions[] = [
       { getCommands: null, answer: disableBuiltinOption },
-      { getCommands: () => [{ name: "mcp:builtin", source: "extension" }], answer: disableBuiltinOption },
+      { getCommands: () => [null, undefined, { name: "mcp:builtin", source: "extension" }], answer: disableBuiltinOption },
       {
         getCommands: () => [
           { name: "mcp:builtin", source: "prompt", sourceInfo: { scope: "user" } },
@@ -516,6 +626,14 @@ describe("builtin:mcp setup prompt (#400)", () => {
       assert.equal(t.asks.length, 0);
       assert.equal(await t.raw(), before);
     }
+
+    // Nullish entries before the valid user-scoped extension command are safely skipped.
+    const validWithNull = await start(INSTALLED, {
+      getCommands: () => [null, { name: "mcp:builtin", source: "extension", sourceInfo: { scope: "user" } }],
+      answer: disableBuiltinOption,
+    });
+    await validWithNull.mock.events.get("session_start")({ reason: "startup" }, validWithNull.ctx);
+    assert.equal(validWithNull.asks.length, 1);
   });
 
   it("never asks headless runs, one-run trials, or users with an explicit entry", async () => {
@@ -552,9 +670,12 @@ describe("/mcp:builtin (#400)", () => {
     assert.equal(t.notes.at(-1), "Usage: /mcp:builtin <enable|disable>");
   });
 
-  it("reports a malformed settings.json instead of rewriting it or claiming success", async () => {
+  it("reports a malformed settings.json instead of rewriting it or claiming success, and keeps /mcp working", async () => {
     for (const text of ['{ "extensions": [', '[{ "theme": "dark" }]', '{ "extensions": "x" }']) {
       const t = await start(text);
+      const status = await t.status();
+      assert.match(status, /No servers configured/);
+      assert.match(status, /Could not check Pi's built-in MCP setting:/);
       await t.builtin("disable");
       assert.match(t.notes.at(-1) ?? "", /Could not disable Pi's built-in MCP: .*settings\.json/, text);
       assert.equal(await t.raw(), text);

@@ -131,11 +131,7 @@ export class BuiltinMcpSetup {
     if (signal.aborted || !ctx.hasUI) return;
     try {
       if (!(await this.isPending()) || signal.aborted) return;
-      const choice = await ctx.ui.select(
-        "Pi's built-in MCP is replaced by pi-mcp-extension, and Pi warns about it on every launch.",
-        [disableBuiltinOption, keepBuiltinOption],
-        { signal },
-      );
+      const choice = await selectBuiltinChoice(ctx, signal);
       if (!signal.aborted) await this.applyChoice(choice, ctx, signal);
     } catch (err) {
       const message = `Could not set up Pi's built-in MCP: ${formatErrorMessage(err)}`;
@@ -143,4 +139,32 @@ export class BuiltinMcpSetup {
       if (!signal.aborted) ctx.ui.notify(`pi-mcp: ${message}`, "warning");
     }
   }
+}
+
+function selectBuiltinChoice(ctx: ExtensionContext, signal: AbortSignal): Promise<string | undefined> {
+  return new Promise<string | undefined>((resolve, reject) => {
+    if (signal.aborted) {
+      resolve(undefined);
+      return;
+    }
+    const onAbort = () => resolve(undefined);
+    signal.addEventListener("abort", onAbort, { once: true });
+    ctx.ui
+      .select(
+        "Pi's built-in MCP is replaced by pi-mcp-extension, and Pi warns about it on every launch.",
+        [disableBuiltinOption, keepBuiltinOption],
+        { signal },
+      )
+      .then(
+        (value) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(value);
+        },
+        (err: unknown) => {
+          signal.removeEventListener("abort", onAbort);
+          if (signal.aborted) resolve(undefined);
+          else reject(err);
+        },
+      );
+  });
 }

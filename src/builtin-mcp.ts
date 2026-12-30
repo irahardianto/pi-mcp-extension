@@ -34,9 +34,9 @@ interface SegmentMatcher {
 const BRACE_SPEC: DelimiterSpec = { open: "{", close: "}", sep: "," };
 const PAREN_SPEC: DelimiterSpec = { open: "(", close: ")", sep: "|" };
 
-/** An entry that names exactly `builtin:mcp`; Pi also accepts `./` after the `+`, `-`, or `!`. */
+/** An entry that names exactly `builtin:mcp`; Pi also accepts `./` after `+` or `-`. */
 function isBuiltinMcpEntry(entry: string): boolean {
-  return entry.trim().replace(/^[+!-]/, "").replace(/^\.[\\/]/, "") === BUILTIN_MCP;
+  return /^(?:!|[+-](?:\.[\\/])?)?builtin:mcp$/.test(entry.trim());
 }
 
 function scanDelimitedGroup(
@@ -67,15 +67,31 @@ function scanDelimitedGroup(
   return null;
 }
 
+function expandCharSequence(body: string): string[] | null {
+  const match = /^([a-zA-Z])\.\.([a-zA-Z])$/.exec(body);
+  if (!match) return null;
+  const start = match[1]!.charCodeAt(0);
+  const end = match[2]!.charCodeAt(0);
+  const step = start <= end ? 1 : -1;
+  return Array.from({ length: Math.abs(end - start) + 1 }, (_, i) => String.fromCharCode(start + i * step));
+}
+
+function resolveBraceGroup(pattern: string, openIndex: number): DelimitedGroup | null {
+  const group = scanDelimitedGroup(pattern, openIndex, BRACE_SPEC);
+  if (!group) return null;
+  if (group.parts.length > 1) return group;
+  const sequence = expandCharSequence(group.parts[0] ?? "");
+  return sequence ? { ...group, parts: sequence } : null;
+}
+
 function findBraceGroup(pattern: string): DelimitedGroup | null {
   for (let i = 0; i < pattern.length; i++) {
     if (pattern[i] === "\\") {
       i++;
       continue;
     }
-    if (pattern[i] !== "{") continue;
-    const group = scanDelimitedGroup(pattern, i, BRACE_SPEC);
-    if (group && group.parts.length > 1) return group;
+    const group = pattern[i] === "{" ? resolveBraceGroup(pattern, i) : null;
+    if (group) return group;
   }
   return null;
 }
@@ -131,19 +147,37 @@ function matchesAnySubpattern(parts: readonly string[], text: string): boolean {
   return parts.some((part) => matchesSegment(part, text));
 }
 
+function collectRepeatEnds(
+  parts: readonly string[],
+  target: string,
+  pos: number,
+  seen: Set<number>,
+): number[] {
+  const next: number[] = [];
+  for (let end = pos + 1; end <= target.length; end++) {
+    if (!seen.has(end) && matchesAnySubpattern(parts, target.slice(pos, end))) {
+      seen.add(end);
+      next.push(end);
+    }
+  }
+  return next;
+}
+
 function matchesRepeat(
   parts: readonly string[],
   target: string,
-  ti: number,
+  start: number,
   minCount: number,
   matchRest: (end: number) => boolean,
 ): boolean {
+  const seen = new Set<number>();
   const allowZero = minCount === 0 || matchesAnySubpattern(parts, "");
-  if (allowZero && matchRest(ti)) return true;
-  for (let end = ti + 1; end <= target.length; end++) {
-    if (matchesAnySubpattern(parts, target.slice(ti, end)) && matchesRepeat(parts, target, end, 0, matchRest)) {
-      return true;
-    }
+  const queue = allowZero ? [start] : collectRepeatEnds(parts, target, start, seen);
+  if (allowZero) seen.add(start);
+  while (queue.length > 0) {
+    const pos = queue.shift()!;
+    if (matchRest(pos)) return true;
+    queue.push(...collectRepeatEnds(parts, target, pos, seen));
   }
   return false;
 }
@@ -226,8 +260,10 @@ function matchesSegment(pattern: string, target: string): boolean {
  * Whether a `!` exclude glob in `extensions` actually matches `builtin:mcp` under Pi's minimatch
  * rules, without falsely matching unrelated file excludes such as `!./experimental/*.ts`.
  */
-function matchesBuiltinMcpGlob(rawPattern: string): boolean {
-  const [, bangs = "", body = ""] = /^(!*)(.*)$/.exec(rawPattern) ?? [];
+function matchesBuiltinMcpGlob(rawPattern: string, isWindows: boolean): boolean {
+  // WHY: Pi converts Windows `\` path separators to `/` via `toPosixPath()` before calling minimatch.
+  const normalized = isWindows ? rawPattern.replaceAll("\\", "/") : rawPattern;
+  const [, bangs = "", body = ""] = /^(!*)(.*)$/.exec(normalized) ?? [];
   if (!body) return false;
   const candidates = expandBraces(body);
   // WHY: If brace expansion exceeds the cap, treat it conservatively as a possible preference
@@ -240,11 +276,22 @@ function matchesBuiltinMcpGlob(rawPattern: string): boolean {
   return bangs.length % 2 === 1 ? !matched : matched;
 }
 
+export interface BuiltinMcpPreferenceOptions {
+  isWindows?: boolean | undefined;
+}
+
 /** Whether the user already stated a preference, which must then be left alone. */
-export function hasBuiltinMcpPreference(extensions: readonly string[]): boolean {
+export function hasBuiltinMcpPreference(
+  extensions: readonly string[],
+  options?: BuiltinMcpPreferenceOptions,
+): boolean {
+  const isWindows = options?.isWindows ?? process.platform === "win32";
   return extensions.some((entry) => {
     const trimmed = entry.trim();
-    return isBuiltinMcpEntry(trimmed) || (trimmed.startsWith("!") && matchesBuiltinMcpGlob(trimmed.slice(1)));
+    return (
+      isBuiltinMcpEntry(trimmed) ||
+      (trimmed.startsWith("!") && matchesBuiltinMcpGlob(trimmed.slice(1), isWindows))
+    );
   });
 }
 

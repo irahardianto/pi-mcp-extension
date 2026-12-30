@@ -343,10 +343,11 @@ function syncMcpServersPromptSection(
 function isBuiltinMcpInstalledGlobally(pi: ExtensionAPI): boolean {
   const commands = (pi as { getCommands?: ExtensionAPI["getCommands"] }).getCommands?.();
   if (!Array.isArray(commands)) return false;
-  const command = commands.find(
-    (entry) => entry.name === "mcp:builtin" && entry.source === "extension",
-  );
-  return (command?.sourceInfo as { scope?: unknown } | undefined)?.scope === "user";
+  const command = (commands as readonly unknown[]).find((entry): entry is { sourceInfo?: { scope?: unknown } } => {
+    const candidate = entry as { name?: unknown; source?: unknown } | null | undefined;
+    return candidate?.name === "mcp:builtin" && candidate?.source === "extension";
+  });
+  return command?.sourceInfo?.scope === "user";
 }
 
 function isClientActive(
