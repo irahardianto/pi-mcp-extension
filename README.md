@@ -145,7 +145,7 @@ npm run lint           # Type-aware ESLint + complexity checks
 npm run typecheck      # Strict TypeScript check
 npm test               # All test suites (including fast-check fuzzing)
 npm run test:coverage  # Coverage floor (95% lines / 85% branches / 83% functions)
-npm pack --dry-run     # Verify tarball contains only src/, README.md, LICENSE, package.json
+npm pack --dry-run     # Verify tarball contains only src/, README.md, CHANGELOG.md, LICENSE, package.json
 ```
 
 ## Security
