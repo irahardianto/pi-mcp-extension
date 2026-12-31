@@ -6,6 +6,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.18.1] - 2026-12-31
+
 ### Fixed
 - Stop declaring previously direct MCP tools after narrowing them to `deferred` or `codemode` on `/reload`, `/tree`, or session resume, without dropping tools loaded through `tool_search` on other servers (#343).
 
