@@ -356,7 +356,8 @@ export class SessionLifecycle {
     const epoch = ++this.sessionEpoch;
     this.stopInFlightEagerStarts();
     const previousStart = this.activeSessionStart;
-    const turn = this.executeSessionStartTurn(ctx, previousStart, epoch);
+    const isReload = (event as { reason?: unknown } | undefined)?.reason === "reload";
+    const turn = this.executeSessionStartTurn(ctx, previousStart, epoch, isReload);
     this.activeSessionStart = turn.catch(() => {
       // WHY: keep activeSessionStart resolved so a later session_start or session_shutdown never rejects.
     });
@@ -485,7 +486,9 @@ export class SessionLifecycle {
   private async runEagerStarts(
     eagerServers: Array<[string, ServerConfig]>,
     ctx: ExtensionContext,
+    epoch: number,
   ): Promise<void> {
+    this.deps.bridge.exposureRestore.beginBatch();
     this.inFlightEagerBatch.splice(0, this.inFlightEagerBatch.length, ...eagerServers);
     for (const [name, cfg] of eagerServers) {
       if (Object.prototype.hasOwnProperty.call(this.extensionServers, name)) {
@@ -514,6 +517,7 @@ export class SessionLifecycle {
       if (this.pendingEagerOps.length > 0) {
         await Promise.allSettled(this.pendingEagerOps.splice(0));
       }
+      this.deps.bridge.exposureRestore.endBatch(this.isEpochCurrent(epoch));
     }
   }
 
@@ -521,11 +525,15 @@ export class SessionLifecycle {
     ctx: ExtensionContext,
     previousStart: Promise<void>,
     epoch: number,
+    isReload: boolean,
   ): Promise<void> {
     await previousStart;
     await this.reconcileQueue;
+    let startedRestore = false;
     try {
       if (this.isEpochCurrent(epoch)) {
+        this.deps.bridge.exposureRestore.begin(ctx, isReload);
+        startedRestore = true;
         await this.runSessionStart(ctx, epoch);
       }
     } finally {
@@ -540,6 +548,9 @@ export class SessionLifecycle {
         while (this.hasPendingEpochChanges(epoch)) {
           await this.enqueueServerReconcile(ctx);
         }
+      }
+      if (startedRestore) {
+        this.deps.bridge.exposureRestore.finish(this.isEpochCurrent(epoch));
       }
     }
   }
@@ -643,7 +654,7 @@ export class SessionLifecycle {
     if (!this.isEpochCurrent(epoch)) return;
     const eagerServers = this.applyFailedConfigFallback(ctx, includeProjectConfig);
     if (!this.isEpochCurrent(epoch) || eagerServers.length === 0) return;
-    await this.runEagerStarts(eagerServers, ctx);
+    await this.runEagerStarts(eagerServers, ctx, epoch);
   }
 
   private async applyLoadedSessionConfig(
@@ -664,7 +675,7 @@ export class SessionLifecycle {
     }
     const eagerServers = this.commitLoadedConfig(ctx, result, configChanged);
     if (!this.isEpochCurrent(epoch) || eagerServers.length === 0) return;
-    await this.runEagerStarts(eagerServers, ctx);
+    await this.runEagerStarts(eagerServers, ctx, epoch);
   }
 
   private async runSessionStart(
@@ -782,7 +793,7 @@ export class SessionLifecycle {
     this.deps.coordinator.syncStatus(ctx);
 
     if (addedEager.length > 0) {
-      await this.runEagerStarts(addedEager, ctx);
+      await this.runEagerStarts(addedEager, ctx, epoch);
     }
   }
 }

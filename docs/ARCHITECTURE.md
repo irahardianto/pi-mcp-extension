@@ -99,7 +99,15 @@ flowchart TD
   non-`hidden` indirect tools (`deferred` / `codemode`) that Pi 1.3.0 activated out of
   `AgentSession._pendingToolNames` during `registerTool` (`mergePendingRestoredTools()`, so
   sequential multi-server connects preserve restored active tools across `--continue`,
-  `/resume`, `/fork`, `/tree`, and `/reload`); `deferred` and `codemode` both register on Pi
+  `/resume`, `/fork`, `/tree`, and `/reload`). `ToolExposureRestore` records a gated,
+  branch-local `pi-mcp:exposure-snapshot` entry on committed turns (skipped when no `direct`
+  MCP tools exist or on Pi `< 1.3.0`) plus per-`sessionManager` in-memory `/reload` carryover,
+  so narrowing a previously `direct` tool to `deferred` or `codemode` drops it across
+  `/reload`, `/tree` (including already-connected servers via `reconcileTreeBranch()`), and
+  session resume without overwriting the transcript snapshot on idle reloads or clearing
+  `_pendingToolNames` mid-batch before sibling eager, lazy, or `mcp_servers_change` servers
+  reconnect, and flushing any remaining narrowed names via `pi.setActiveTools()` in
+  `before_agent_start` without mutating `event.systemPromptOptions.selectedTools` (#343); `deferred` and `codemode` both register on Pi
   as `deferred` so `codemode`'s own tool description never mutates mid-session with inlined
   MCP schemas, while reaching `codemode` (when `autoEnableCodemode !== false`) and
   `tool_search` tools are pre-activated at session start / server-config change across

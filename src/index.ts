@@ -237,11 +237,19 @@ export default async function (
   pi.on("session_before_tree", () => {
     bridge.snapshotPreTreeActiveTools();
   });
-  pi.on("session_tree", () => {
+  pi.on("session_tree", (_event, ctx) => {
     restoreSessionTreeTools(manager, bridge);
+    bridge.exposureRestore.reconcileTreeBranch(ctx);
   });
   pi.on("input", normalizeActiveTools);
-  pi.on("before_agent_start", (event) => {
+  pi.on("before_agent_start", (event, ctx) => {
+    // WHY: update active tools via `pi.setActiveTools(...)` without mutating
+    // `event.systemPromptOptions.selectedTools` — in Pi 1.3.0 `_prepareRun()`, editing
+    // `selectedTools` flips `handlerEditedTools` and makes Pi ignore `bridge.orderActiveTools()`
+    // as well as earlier/later handlers' `pi.setActiveTools(...)` calls.
+    bridge.exposureRestore.flush(true);
+    // WHY: a resume or reload without a turn must not overwrite the previous transcript's loadout.
+    bridge.exposureRestore.save(ctx);
     bridge.clearPreTreeSnapshot();
     bridge.orderActiveTools();
     // WHY: read `pi.getActiveTools()` rather than `event.systemPromptOptions?.selectedTools` — an
@@ -249,12 +257,20 @@ export default async function (
     // folds back into `systemPromptOptions.selectedTools` after all handlers finish.
     syncMcpServersPromptSection(event?.systemPromptOptions?.sections, manager, bridge, pi);
   });
-  pi.on("tool_execution_end", normalizeActiveTools);
+  pi.on("tool_execution_end", (_event, ctx) => {
+    bridge.exposureRestore.save(ctx);
+    normalizeActiveTools();
+  });
   pi.on("before_provider_request", (event) => bridge.orderPayloadTools(event.payload));
 
   pi.on("session_shutdown", async (event, ctx: ExtensionContext) => {
     const isReload = event?.reason === "reload";
     builtinMcp?.endSession();
+    if (isReload) {
+      bridge.exposureRestore.captureReload(ctx);
+    } else {
+      bridge.exposureRestore.clearReloadCarryover(ctx);
+    }
     bridge.clearPreTreeSnapshot();
     bridge.setReloadShutdown(isReload);
     try {

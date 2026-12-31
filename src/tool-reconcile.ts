@@ -76,6 +76,7 @@ export interface LiveRefreshStateResult {
 
 /** Input for preserving indirect tools restored from Pi 1.3.0 `_pendingToolNames` on registration. */
 export interface PendingRestoredToolsInput {
+  onRestored?: (name: string) => void;
   desiredActive: Iterable<string>;
   piExposures: ReadonlyMap<string, McpExposure>;
   activeBefore: Iterable<string>;
@@ -461,6 +462,7 @@ export function mergePendingRestoredTools(input: PendingRestoredToolsInput): Set
   for (const [piName, exposure] of input.piExposures) {
     if (isIndirectMcpExposure(exposure) && !before.has(piName) && after.has(piName)) {
       merged.add(piName);
+      input.onRestored?.(piName);
     }
   }
   return merged;
