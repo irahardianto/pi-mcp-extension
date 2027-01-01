@@ -303,6 +303,8 @@ export class SessionLifecycle {
   // registration landed after it snapshotted the registry.
   private changeEventCount = 0;
   private appliedChangeCount = 0;
+  private queuedReconcileTurns = 0;
+  private pendingStaging: { promise: Promise<void>; resolve: () => void } | null = null;
   private reconcileQueue: Promise<void> = Promise.resolve();
   private activeSessionStart: Promise<void> = Promise.resolve();
   // Remembers the last accepted session_start event object so Pi 1.3.0 RPC's
@@ -335,6 +337,19 @@ export class SessionLifecycle {
     return withExtensionServers(this.fileProvenance, Object.keys(this.extensionServers));
   }
 
+  /** Whether a session is currently active (false before first start, during reload, and after shutdown). */
+  isSessionActive(): boolean {
+    return this.sessionActive;
+  }
+
+  /**
+   * Promise that resolves once queued `mcp_servers_change` reconciles have finished teardown,
+   * staged added/updated servers, and started their eager connection attempts (or settled/bailed).
+   */
+  getPendingServerStaging(): Promise<void> | undefined {
+    return this.pendingStaging?.promise;
+  }
+
   async handleSessionStart(ctx: ExtensionContext, event?: unknown): Promise<void> {
     // WHY: Pi 1.3.0 RPC calls rebindSession() twice on new_session/switch_session/
     // fork/clone, emitting the exact same event object reference twice. Joining
@@ -354,6 +369,7 @@ export class SessionLifecycle {
     // settled before runSessionStart diffs sessionConfig against config.
     this.sessionActive = false;
     const epoch = ++this.sessionEpoch;
+    this.resolvePendingStaging();
     this.stopInFlightEagerStarts();
     const previousStart = this.activeSessionStart;
     const isReload = (event as { reason?: unknown } | undefined)?.reason === "reload";
@@ -388,6 +404,7 @@ export class SessionLifecycle {
     this.lastSessionStartEvent = undefined;
     this.sessionActive = false;
     this.sessionEpoch += 1;
+    this.resolvePendingStaging();
     this.inFlightEager.clear();
     this.inFlightEagerBatch.length = 0;
     reportDiagnostic({
@@ -487,6 +504,7 @@ export class SessionLifecycle {
     eagerServers: Array<[string, ServerConfig]>,
     ctx: ExtensionContext,
     epoch: number,
+    onStarted?: () => void,
   ): Promise<void> {
     this.deps.bridge.exposureRestore.beginBatch();
     this.inFlightEagerBatch.splice(0, this.inFlightEagerBatch.length, ...eagerServers);
@@ -509,7 +527,11 @@ export class SessionLifecycle {
         this.deps.bridge.ensureDiscoveryTools(
           collectConfiguredExposures(this.inFlightEagerBatch.map(([, cfg]) => cfg)),
         );
-        await this.deps.coordinator.startEagerServers(this.inFlightEagerBatch, ctx);
+        const starting = this.deps.coordinator.startEagerServers(this.inFlightEagerBatch, ctx);
+        onStarted?.();
+        await starting;
+      } else {
+        onStarted?.();
       }
     } finally {
       this.inFlightEager.clear();
@@ -724,19 +746,51 @@ export class SessionLifecycle {
     }
   }
 
+  private ensurePendingStaging(): void {
+    if (this.pendingStaging) return;
+    let resolve!: () => void;
+    const promise = new Promise<void>((res) => {
+      resolve = res;
+    });
+    this.pendingStaging = { promise, resolve };
+  }
+
+  private resolvePendingStaging(): void {
+    const pending = this.pendingStaging;
+    if (!pending) return;
+    this.pendingStaging = null;
+    pending.resolve();
+  }
+
+  private resolveStagingIfCaughtUp(): void {
+    if (this.changeEventCount === this.appliedChangeCount) {
+      this.resolvePendingStaging();
+    }
+  }
+
   private enqueueServerReconcile(ctx: ExtensionContext): Promise<void> {
     const epoch = this.sessionEpoch;
+    this.queuedReconcileTurns += 1;
+    this.ensurePendingStaging();
     // WHY: Pi's registry announces every register()/unregister(), including during extension
     // loading (before session_start has checked trust and read <cwd>/.pi/mcp.json) and after
     // session_shutdown. Spawning servers then attaches child processes to no session; the
     // built-in MCP extension ignores those events the same way (its session signal starts
     // aborted). session_start reads the registry itself, so the turn just no-ops instead.
-    const turn = this.reconcileQueue.then(() => this.reconcileRegisteredServers(ctx, epoch));
-    // WHY: the emitter is fire-and-forget, so a rejected turn would become an unhandled
-    // rejection; report it instead and keep the queue usable for later registrations.
-    this.reconcileQueue = turn.catch((err: unknown) => {
-      this.handleReconcileError(err, epoch, ctx);
-    });
+    const turn = this.reconcileQueue
+      .then(() => this.reconcileRegisteredServers(ctx, epoch))
+      // WHY: the emitter is fire-and-forget, so a rejected turn would become an unhandled
+      // rejection; report it instead and keep the queue usable for later registrations.
+      .catch((err: unknown) => {
+        this.handleReconcileError(err, epoch, ctx);
+      })
+      .finally(() => {
+        this.queuedReconcileTurns -= 1;
+        if (this.queuedReconcileTurns === 0) {
+          this.resolvePendingStaging();
+        }
+      });
+    this.reconcileQueue = turn;
     return this.reconcileQueue;
   }
 
@@ -793,7 +847,9 @@ export class SessionLifecycle {
     this.deps.coordinator.syncStatus(ctx);
 
     if (addedEager.length > 0) {
-      await this.runEagerStarts(addedEager, ctx, epoch);
+      await this.runEagerStarts(addedEager, ctx, epoch, () => this.resolveStagingIfCaughtUp());
+    } else {
+      this.resolveStagingIfCaughtUp();
     }
   }
 }

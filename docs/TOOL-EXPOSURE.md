@@ -85,6 +85,7 @@ Active MCP tools keep one deterministic order across session starts, `/tree` nav
 
 ## Connection Readiness & Active Tool Policies
 
+- **Calls during connection or recovery** wait up to two seconds for discovery already in progress. Direct calls and resource requests with a `server` wait only for their server. An unfiltered `mcp_list_resources`, Pi 1.3.0+ `tool_search`, or a `codemode` discovery script waits for all pending servers. Named scripts use Pi's `reachesTools` words to narrow the wait. A timeout leaves connection attempts running. Idle servers still need `mcp_connect` or `/mcp:start`.
 - **`mcp_status` accounting**: Reports `tools: { discovered, active, expected, inactiveDirect?, indirectFiltered? }`:
   - `discovered`: total tools registered for the server
   - `active`: tools currently active in Pi

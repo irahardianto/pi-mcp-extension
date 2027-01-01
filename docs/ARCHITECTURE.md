@@ -235,6 +235,23 @@ While `ready`, three independent recovery paths exist:
 
 `_recover()` shuts the server down, bumps its `generation`, and reconnects on a
 microtask; the generation guard prevents a stop during cleanup from being resurrected.
+`ServerManager.waitForInFlight()` observes pending background recoveries (including
+the old transport's teardown), active stateful HTTP 404 recoveries
+(`HttpSessionTracker.getActiveRecovery()`), and ordinary `server.attempt` promises,
+including eager starts from `mcp_servers_change`. When a `mcp_servers_change` reconcile
+is still tearing down replaced servers or queued behind an earlier turn, the `tool_call`
+hook in `src/index.ts` first awaits `SessionLifecycle.getPendingServerStaging()` under
+the same shared two-second deadline (`createWaitDeadline()`). It selects servers by tool
+ownership, the resource call's `server`, or Pi's optional `reachesTools` metadata
+(guarded against missing inputs and misbehaving `reachesTools` callbacks).
+`reachedServerNames()` matches script words against known tool owners, boundary-aware
+peer-resolved namespaces and `mcp__` aliases (excluding bare server names), and
+pre-registration colliding or truncated tool names. All selected servers share one
+two-second wait per call; abort or timeout ends only that wait, and only initial
+attempts that actually ran the full bound are remembered as timed out in `AttemptWaits`.
+Connection failures stay with the lifecycle that started the work. Pi selects a direct
+tool's definition before the hook runs; that definition reads its client from
+`ToolBridge`'s live bindings, so a call that waited uses the new client.
 Stateful Streamable HTTP `tools/call` and `resources/*` requests rejected with HTTP 404
 coordinate through `ServerManager.recoverExpiredSession()` (`src/http-session.ts`
 `isStreamableHttpSessionExpiredError()` / `awaitSessionRecovery()`): concurrent 404s on the

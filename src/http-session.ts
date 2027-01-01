@@ -83,6 +83,7 @@ export interface RecoverHttpSessionDeps {
 interface ActiveSessionRecovery {
   staleClient: Client;
   promise: Promise<Client>;
+  settled: Promise<void>;
 }
 
 type SessionRecoveryLookup =
@@ -193,6 +194,11 @@ export class HttpSessionTracker {
     return this.activeRecoveries.get(server)?.staleClient;
   }
 
+  /** Return the stable in-flight HTTP 404 recovery promise for `server`, if any. */
+  getActiveRecovery(server: SessionRecoveryTarget): Promise<void> | undefined {
+    return this.activeRecoveries.get(server)?.settled;
+  }
+
   /**
    * Coalesce concurrent HTTP 404s for `deps.staleClient` into one fresh session initialization
    * and wait for it up to the caller's abort signal or request timeout.
@@ -260,11 +266,15 @@ export class HttpSessionTracker {
     // and preventing a stranded entry on synchronous throw) while still executing before any
     // setImmediate fallback from _scheduleErrorRecovery().
     const promise = Promise.resolve().then(() => this._executeRecovery(deps));
-    this.activeRecoveries.set(server, { staleClient, promise });
-    promise.catch(() => {
-      // WHY: Callers may abort or time out before the shared recovery settles; its failure
-      // is already reported by onRecoveryFailure and must never go unhandled.
-    });
+    // WHY: Callers may abort or time out before the shared recovery settles; its failure
+    // is already reported by onRecoveryFailure and must never go unhandled. Keeping one
+    // stable void promise also lets ServerManager.waitForInFlight observe the recovery
+    // across the microtask and teardown window before startServer() installs server.attempt.
+    const settled = promise.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.activeRecoveries.set(server, { staleClient, promise, settled });
     return promise;
   }
 
