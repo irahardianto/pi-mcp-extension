@@ -112,13 +112,16 @@ export class AttemptWaits {
     attempts: () => Promise<void>[],
     options: { signal?: AbortSignal | undefined; timeoutMs: number },
   ): Promise<void> {
-    const pending = () => attempts().filter((attempt) => !this.expired.has(attempt));
+    let lastBatch: Promise<void>[] = [];
+    const pending = () => {
+      lastBatch = attempts().filter((attempt) => !this.expired.has(attempt));
+      return lastBatch;
+    };
     const settled = await waitForAttempts(pending, options);
-    // WHY: an attempt in retry backoff can run for most of a minute. Once one call has
-    // waited the full bound on it, later calls (each inner codemode call fires
-    // tool_call) go straight through instead of paying the bound again.
+    // WHY: inner codemode calls should not wait again on a timed-out attempt.
+    // Re-reading the servers here could expire a recovery this call never waited on.
     if (!settled && options.timeoutMs > 0 && !options.signal?.aborted) {
-      for (const attempt of pending()) this.expired.add(attempt);
+      for (const attempt of lastBatch) this.expired.add(attempt);
     }
   }
 }

@@ -257,3 +257,31 @@ it("follows a newer attempt while waiting for a peer without resetting the deadl
   t.mock.timers.tick(500);
   assert.equal(await pending(waiting), false);
 });
+
+it("does not charge a search timeout to a recovery that began while it waited for another server", async (t) => {
+  const { add, call, connections, first } = await connected(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const registering = add("slow");
+  await setImmediate();
+  const slow = connections.get("slow")!;
+  await slow.listing;
+  const search = call("tool_search");
+  assert.equal(await pending(search), true);
+  t.mock.timers.tick(1999);
+
+  first.transport.onclose?.();
+  await setImmediate();
+  const replacement = connections.get("docs")!;
+  assert.notEqual(replacement, first);
+  await replacement.listing;
+  t.mock.timers.tick(1);
+  await search;
+
+  assert.equal(await pending(call("mcp_list_resources", { server: "slow" })), false);
+  const targeted = call("mcp_list_resources", { server: "docs" });
+  assert.equal(await pending(targeted), true);
+  replacement.release();
+  await targeted;
+  slow.release();
+  await registering;
+});
