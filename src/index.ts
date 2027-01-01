@@ -24,13 +24,20 @@ import { hasNoMcpFlag } from "./commands.js";
 import { registerManagementTools } from "./register-tools.js";
 import { ServerManager, type ManagedServer } from "./server-manager.js";
 import type { SessionExpiredHandler } from "./http-session.js";
+import { createWaitDeadline, type WaitDeadline } from "./mcp-client.js";
 import { ToolBridge } from "./tool-bridge.js";
-import { MANAGEMENT_TOOL_NAMES } from "./tool-names.js";
-import { reachedServerNames } from "./tool-namespace.js";
+import { MANAGEMENT_TOOL_NAMES, RESERVED_MANAGEMENT_TOOL_NAMES } from "./tool-names.js";
+import {
+  matchesToolPrefix,
+  mayReachAnyMcpServer,
+  normalizeReachWords,
+  reachedServerNames,
+} from "./tool-namespace.js";
 import { ResourceBridge } from "./resource-bridge.js";
 import { ConnectionCoordinator } from "./connection-coordinator.js";
 import { CallbackServer } from "./callback-server.js";
 import { authorize as runAuthorize } from "./authorize-flow.js";
+import { describeError } from "./debug-log-format.js";
 import {
   DebugLog,
   isDebugLogEnabled,
@@ -262,7 +269,12 @@ export default async function (
     // folds back into `systemPromptOptions.selectedTools` after all handlers finish.
     syncMcpServersPromptSection(event?.systemPromptOptions?.sections, manager, bridge, pi);
   });
-  pi.on("tool_call", (event, ctx) => waitForReachedServers(pi, manager, bridge, { ...event, signal: ctx.signal }));
+  pi.on("tool_call", (event, ctx) =>
+    waitForReachedServers(
+      { pi, lifecycle, manager, bridge },
+      { toolName: event?.toolName, input: event?.input, signal: ctx?.signal },
+    ),
+  );
   pi.on("tool_execution_end", (_event, ctx) => {
     bridge.exposureRestore.save(ctx);
     normalizeActiveTools();
@@ -311,39 +323,185 @@ export default async function (
   registerManagementTools(pi, { manager, coordinator, bridge, resources, getProvenance });
 }
 
-async function waitForReachedServers(
-  pi: ExtensionAPI,
-  manager: ServerManager,
-  bridge: ToolBridge,
-  call: { toolName: string; input: Record<string, unknown>; signal: AbortSignal | undefined },
-): Promise<void> {
-  // Let a just-enqueued mcp_servers_change stage its eager starts first.
-  await Promise.resolve();
-  const servers = manager.getAllServers();
-  if (call.signal?.aborted || !servers.some((s) => (s.recovery ?? s.attempt) !== undefined)) return;
-  const names = serversForToolCall(pi, bridge, servers, call);
-  await manager.waitForInFlight(names, { signal: call.signal, timeoutMs: TOOL_CALL_WAIT_MS });
+interface ToolReadinessDeps {
+  pi: ExtensionAPI;
+  lifecycle: SessionLifecycle;
+  manager: ServerManager;
+  bridge: ToolBridge;
 }
 
-function serversForToolCall(
+interface ToolCallTarget {
+  toolName: unknown;
+  input: unknown;
+  signal: AbortSignal | undefined;
+}
+
+type ToolCallReachPlan =
+  | { kind: "owner"; serverName: string }
+  | { kind: "resource"; serverName: string | undefined }
+  | { kind: "reach"; reach: readonly string[] | "all" }
+  | { kind: "direct-prefix"; toolName: string };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function findRegisteredTool(
+  pi: ExtensionAPI,
+  toolName: string,
+): { name: string; reachesTools?: ((input: Record<string, unknown>) => unknown) | undefined } | undefined {
+  const allTools = typeof pi.getAllTools === "function" ? pi.getAllTools() : undefined;
+  return Array.isArray(allTools)
+    ? allTools.find((candidate) => candidate.name === toolName)
+    : undefined;
+}
+
+function isResourceManagementTool(toolName: string): boolean {
+  return (
+    toolName === MANAGEMENT_TOOL_NAMES.listResources ||
+    toolName === MANAGEMENT_TOOL_NAMES.readResource
+  );
+}
+
+function readToolReach(
+  tool: { name: string; reachesTools: (input: Record<string, unknown>) => unknown },
+  input: Record<string, unknown>,
+): readonly string[] | "all" {
+  // WHY: Pi's emitToolCall does not catch handler exceptions — a misbehaving third-party
+  // reachesTools() implementation or broken iterable must never throw and block tool execution.
+  try {
+    return normalizeReachWords(tool.reachesTools(input));
+  } catch (err) {
+    const { kind, message } = describeError(err);
+    reportDiagnostic({
+      level: "warn",
+      event: "tool_call.reaches_tools_error",
+      message: `reachesTools() failed for tool "${tool.name}": ${message}`,
+      fields: { tool: tool.name, kind },
+    });
+    return [];
+  }
+}
+
+function planNonDirectToolReach(
   pi: ExtensionAPI,
   bridge: ToolBridge,
-  servers: readonly ManagedServer[],
-  { toolName, input }: { toolName: string; input: Record<string, unknown> },
-): readonly string[] {
-  const owner = bridge.getToolOwner(toolName);
-  if (owner !== undefined) return [owner];
-  if (toolName === MANAGEMENT_TOOL_NAMES.listResources || toolName === MANAGEMENT_TOOL_NAMES.readResource) {
-    return typeof input.server === "string" && input.server ? [input.server] : servers.map((s) => s.name);
+  toolName: string,
+  input: Record<string, unknown>,
+): ToolCallReachPlan | null {
+  if (RESERVED_MANAGEMENT_TOOL_NAMES.has(toolName)) return null;
+  const tool = findRegisteredTool(pi, toolName);
+  if (typeof tool?.reachesTools === "function") {
+    const reach = readToolReach({ name: tool.name, reachesTools: tool.reachesTools }, input);
+    const canReach = mayReachAnyMcpServer(reach, bridge.getToolPrefix(), (word) =>
+      bridge.getToolOwner(word),
+    );
+    return canReach ? { kind: "reach", reach } : null;
   }
-  const tool = pi.getAllTools?.().find((candidate) => candidate.name === toolName);
-  if (typeof tool?.reachesTools !== "function") return [];
-  return reachedServerNames(
-    tool.reachesTools(input),
-    bridge.getToolPrefix(),
-    servers.map((s) => s.name),
-    (word) => bridge.getToolOwner(word),
+  // WHY: When mcp_servers_change replaces a server config, removeServer() clears toolOwners
+  // before the replacement finishes discovery; match by tool-name prefix (including >55-char
+  // truncated prefixes) so prepared direct calls still wait for the replacement server.
+  return matchesToolPrefix(toolName, bridge.getToolPrefix())
+    ? { kind: "direct-prefix", toolName }
+    : null;
+}
+
+function planToolCallReach(
+  pi: ExtensionAPI,
+  bridge: ToolBridge,
+  call: { toolName: unknown; input: unknown },
+): ToolCallReachPlan | null {
+  if (typeof call.toolName !== "string" || call.toolName.length === 0) return null;
+  const owner = bridge.getToolOwner(call.toolName);
+  if (owner !== undefined) return { kind: "owner", serverName: owner };
+  const input = isRecord(call.input) ? call.input : {};
+  if (isResourceManagementTool(call.toolName)) {
+    const serverName = typeof input.server === "string" && input.server ? input.server : undefined;
+    return { kind: "resource", serverName };
+  }
+  return planNonDirectToolReach(pi, bridge, call.toolName, input);
+}
+
+function resolvePlanServers(
+  plan: ToolCallReachPlan,
+  bridge: ToolBridge,
+  servers: readonly ManagedServer[],
+): readonly string[] {
+  if (plan.kind === "owner") return [plan.serverName];
+  const serverNames = servers.map((s) => s.name);
+  if (plan.kind === "resource") return plan.serverName ? [plan.serverName] : serverNames;
+  const reach = plan.kind === "reach" ? plan.reach : [plan.toolName];
+  return reachedServerNames(reach, bridge.getToolPrefix(), serverNames, (word) =>
+    bridge.getToolOwner(word),
   );
+}
+
+async function awaitPendingStaging(
+  lifecycle: SessionLifecycle,
+  initialStaging: Promise<void>,
+  deadline: WaitDeadline,
+): Promise<boolean> {
+  // WHY: Distinguish microtask-only staging (0 ms elapsed, so the newly started attempt receives
+  // the full 2 s bound and should expire on timeout) from async teardown/queued waits (> 1 ms,
+  // where the freshly started attempt only got a partial budget and must not be marked expired).
+  let spentTime = false;
+  const probe = setTimeout(() => {
+    spentTime = true;
+  }, 1);
+  try {
+    let staging: Promise<void> | undefined = initialStaging;
+    while (staging) {
+      await Promise.race([staging, deadline.done]);
+      if (deadline.aborted || deadline.timedOut) return spentTime;
+      staging = lifecycle.getPendingServerStaging();
+    }
+    return spentTime;
+  } finally {
+    clearTimeout(probe);
+  }
+}
+
+async function waitForStagedServers(
+  deps: ToolReadinessDeps,
+  call: ToolCallTarget,
+  plan: ToolCallReachPlan,
+  initialStaging: Promise<void>,
+): Promise<void> {
+  const deadline = createWaitDeadline({ signal: call.signal, timeoutMs: TOOL_CALL_WAIT_MS });
+  try {
+    const stagingSpentTime = await awaitPendingStaging(deps.lifecycle, initialStaging, deadline);
+    if (deadline.aborted || deadline.timedOut || !deps.lifecycle.isSessionActive()) return;
+    if (!deps.manager.hasInFlightWork()) return;
+    const names = resolvePlanServers(plan, deps.bridge, deps.manager.getAllServers());
+    if (names.length === 0) return;
+    await deps.manager.waitForInFlight(names, {
+      signal: call.signal,
+      timeoutMs: TOOL_CALL_WAIT_MS,
+      deadline,
+      markExpiredOnTimeout: !stagingSpentTime,
+    });
+  } finally {
+    deadline.dispose();
+  }
+}
+
+async function waitForReachedServers(
+  deps: ToolReadinessDeps,
+  call: ToolCallTarget,
+): Promise<void> {
+  if (call.signal?.aborted) return;
+  const initialStaging = deps.lifecycle.getPendingServerStaging();
+  if (!initialStaging && !deps.manager.hasInFlightWork()) return;
+  const plan = planToolCallReach(deps.pi, deps.bridge, call);
+  if (!plan) return;
+  if (initialStaging) {
+    await waitForStagedServers(deps, call, plan, initialStaging);
+    return;
+  }
+  const names = resolvePlanServers(plan, deps.bridge, deps.manager.getAllServers());
+  if (names.length > 0) {
+    await deps.manager.waitForInFlight(names, { signal: call.signal, timeoutMs: TOOL_CALL_WAIT_MS });
+  }
 }
 
 function restoreSessionTreeTools(manager: ServerManager, bridge: ToolBridge): void {

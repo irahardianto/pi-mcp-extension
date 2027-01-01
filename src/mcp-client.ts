@@ -69,39 +69,150 @@ function resolveTimerDeps(deps?: Partial<McpClientTimerDeps> | undefined): McpCl
   };
 }
 
+/** Shared deadline handle so multi-phase tool-call waits share one timer and abort listener. */
+export interface WaitDeadline {
+  readonly timedOut: boolean;
+  readonly aborted: boolean;
+  readonly done: Promise<void>;
+  dispose: () => void;
+}
+
+export interface WaitForAttemptsOptions {
+  signal?: AbortSignal | undefined;
+  timeoutMs: number;
+  deadline?: WaitDeadline | undefined;
+}
+
+export interface AttemptWaitOptions extends WaitForAttemptsOptions {
+  /** Set `false` when part of `deadline` was already spent in an earlier phase (e.g. staging). */
+  markExpiredOnTimeout?: boolean | undefined;
+}
+
+const noopDispose = (): void => undefined;
+
+function createEndedDeadline(timedOut: boolean, aborted: boolean): WaitDeadline {
+  return { timedOut, aborted, done: Promise.resolve(), dispose: noopDispose };
+}
+
+class ActiveWaitDeadline implements WaitDeadline {
+  private _timedOut = false;
+  private _aborted = false;
+  readonly done: Promise<void>;
+  private readonly clear: () => void;
+
+  constructor(
+    signal: AbortSignal | undefined,
+    timeoutMs: number,
+    timers: McpClientTimerDeps,
+  ) {
+    let resolveDone!: () => void;
+    this.done = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+    const onTimeout = () => {
+      if (!this._aborted) {
+        this._timedOut = true;
+        resolveDone();
+      }
+    };
+    const onAbort = () => {
+      if (!this._timedOut) {
+        this._aborted = true;
+        resolveDone();
+      }
+    };
+    const timer = timers.setTimeout(onTimeout, timeoutMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    this.clear = () => {
+      timers.clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
+  }
+
+  get timedOut(): boolean {
+    return this._timedOut;
+  }
+
+  get aborted(): boolean {
+    return this._aborted;
+  }
+
+  dispose(): void {
+    this.clear();
+  }
+}
+
+/**
+ * Create a single timer + abort listener shared across one tool call's readiness wait phases.
+ */
+export function createWaitDeadline(
+  options: { signal?: AbortSignal | undefined; timeoutMs: number },
+  deps?: Partial<McpClientTimerDeps>,
+): WaitDeadline {
+  const { signal, timeoutMs } = options;
+  if (signal?.aborted) return createEndedDeadline(false, true);
+  if (timeoutMs <= 0) return createEndedDeadline(true, false);
+  return new ActiveWaitDeadline(signal, timeoutMs, resolveTimerDeps(deps));
+}
+
+function isDeadlineEnded(deadline: WaitDeadline): boolean {
+  return deadline.aborted || deadline.timedOut;
+}
+
+async function waitLoop(
+  pending: () => Promise<void>[],
+  initial: Promise<void>[],
+  deadline: WaitDeadline,
+): Promise<boolean> {
+  // WHY: another attempt can start while a peer is still connecting. Follow each
+  // promise once under the original deadline. The connect owner reports failures.
+  const seen = new Set<Promise<void>>();
+  let attempts = initial;
+  while (attempts.length > 0) {
+    await Promise.race([Promise.allSettled(attempts), deadline.done]);
+    if (isDeadlineEnded(deadline)) return false;
+    for (const attempt of attempts) seen.add(attempt);
+    attempts = pending().filter((attempt) => !seen.has(attempt));
+  }
+  return true;
+}
+
 /**
  * Bound one tool call's wait without cancelling the shared connection attempts.
  * Resolves `false` when the deadline or abort ended the wait first, else `true`.
  */
 export async function waitForAttempts(
   pending: () => Promise<void>[],
-  options: { signal?: AbortSignal | undefined; timeoutMs: number },
+  options: WaitForAttemptsOptions,
   deps?: Partial<McpClientTimerDeps>,
 ): Promise<boolean> {
-  const { signal, timeoutMs } = options;
-  let attempts = pending();
+  const attempts = pending();
   if (!attempts.length) return true;
-  if (signal?.aborted || timeoutMs <= 0) return false;
-  const timers = resolveTimerDeps(deps);
-  let onAbort!: () => void;
-  const cancelled = new Promise<void>((resolve) => { onAbort = () => resolve(); });
-  const timer = timers.setTimeout(onAbort, timeoutMs);
+  const ownsDeadline = options.deadline === undefined;
+  const deadline = options.deadline ?? createWaitDeadline(options, deps);
   try {
-    signal?.addEventListener("abort", onAbort, { once: true });
-    // WHY: another attempt can start while a peer is still connecting. Follow each
-    // promise once under the original deadline. The connect owner reports failures.
-    const seen = new Set<Promise<void>>();
-    while (attempts.length > 0) {
-      const settled = await Promise.race([Promise.allSettled(attempts), cancelled]);
-      if (!settled) return false;
-      for (const attempt of attempts) seen.add(attempt);
-      attempts = pending().filter((attempt) => !seen.has(attempt));
-    }
-    return true;
+    if (isDeadlineEnded(deadline)) return false;
+    return await waitLoop(pending, attempts, deadline);
   } finally {
-    timers.clearTimeout(timer);
-    signal?.removeEventListener("abort", onAbort);
+    if (ownsDeadline) deadline.dispose();
   }
+}
+
+function trackSettledAttempts(attempts: readonly Promise<void>[]): Set<Promise<void>> {
+  const settled = new Set<Promise<void>>();
+  for (const attempt of attempts) {
+    // WHY: Attach both fulfillment and rejection handlers so tracking individual
+    // settlement never creates an unhandled rejection when an attempt fails.
+    void attempt.then(
+      () => {
+        settled.add(attempt);
+      },
+      () => {
+        settled.add(attempt);
+      },
+    );
+  }
+  return settled;
 }
 
 /** Tool-call waits that share a memory of the attempts one of them already timed out on. */
@@ -110,18 +221,31 @@ export class AttemptWaits {
 
   async wait(
     attempts: () => Promise<void>[],
-    options: { signal?: AbortSignal | undefined; timeoutMs: number },
+    options: AttemptWaitOptions,
+    deps?: Partial<McpClientTimerDeps>,
   ): Promise<void> {
-    let lastBatch: Promise<void>[] = [];
-    const pending = () => {
-      lastBatch = attempts().filter((attempt) => !this.expired.has(attempt));
-      return lastBatch;
-    };
-    const settled = await waitForAttempts(pending, options);
-    // WHY: inner codemode calls should not wait again on a timed-out attempt.
-    // Re-reading the servers here could expire a recovery this call never waited on.
-    if (!settled && options.timeoutMs > 0 && !options.signal?.aborted) {
-      for (const attempt of lastBatch) this.expired.add(attempt);
+    if (options.deadline && isDeadlineEnded(options.deadline)) return;
+    const pending = () => attempts().filter((attempt) => !this.expired.has(attempt));
+    const initial = pending();
+    if (initial.length === 0) return;
+    const settledInitial = trackSettledAttempts(initial);
+    const completed = await waitForAttempts(pending, options, deps);
+    // WHY: an attempt in retry backoff can run for most of a minute. Once one call has
+    // waited the full bound on it, later calls (each inner codemode call fires
+    // tool_call) go straight through instead of paying the bound again. Only expire
+    // attempts from `initial` that are still unsettled so a healthy peer reconnect that
+    // started mid-wait is never poisoned by another server's timeout.
+    const canExpire =
+      options.markExpiredOnTimeout !== false &&
+      options.timeoutMs > 0 &&
+      !options.signal?.aborted &&
+      !options.deadline?.aborted;
+    if (!completed && canExpire) {
+      for (const attempt of initial) {
+        if (!settledInitial.has(attempt)) {
+          this.expired.add(attempt);
+        }
+      }
     }
   }
 }

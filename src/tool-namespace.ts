@@ -9,6 +9,9 @@ import { redactSecrets } from "./secret-redaction.js";
 import { sanitizeTerminalText } from "./terminal-text.js";
 import {
   compareNamesForAssignment,
+  isCollidingServerStemLoser,
+  MAX_HASHED_TOOL_STEM_LEN,
+  MAX_TOOL_NAME_LEN,
   sanitizeIdentifierSegment,
   shortSha256Hex,
 } from "./tool-names.js";
@@ -188,24 +191,163 @@ export function resolveAllServerNamespaceIds(
   return resolved;
 }
 
+/** Matches the 8-char SHA-256 suffix (and optional collision counter) appended by buildToolName / resolveUniqueToolName. */
+const HASHED_TOOL_SUFFIX = /_[0-9a-f]{8}$|_[0-9a-f]{1,8}_\d+$/;
+
+interface ServerReachMatcher {
+  serverName: string;
+  namespaceName: string;
+  prefixedAliases: readonly string[];
+  sanitizedPrefix: string;
+  truncatedStem: string | undefined;
+  isDisambiguated: boolean;
+  isStemLoser: boolean;
+}
+
+function isWordAtBoundary(word: string, identifier: string): boolean {
+  return word === identifier || word.startsWith(`${identifier}_`);
+}
+
+function isDoubleUnderscoreAliasMatch(word: string, alias: string): boolean {
+  return word === alias || word.startsWith(`${alias}__`);
+}
+
+function matchesTruncatedStem(word: string, truncatedStem: string | undefined): boolean {
+  if (truncatedStem === undefined || word.length !== MAX_TOOL_NAME_LEN) return false;
+  return word.startsWith(`${truncatedStem}_`) && HASHED_TOOL_SUFFIX.test(word);
+}
+
+/** Whether `word` matches the configured `<prefix>_` tool/namespace prefix (including truncated >55-char prefixes). */
+export function matchesToolPrefix(word: string, prefix: string): boolean {
+  if (word.startsWith(`${prefix}_`)) return true;
+  if (prefix.length <= MAX_HASHED_TOOL_STEM_LEN) return false;
+  return matchesTruncatedStem(word, prefix.slice(0, MAX_HASHED_TOOL_STEM_LEN));
+}
+
+function buildServerReachMatchers(
+  prefix: string,
+  serverNames: readonly string[],
+): ServerReachMatcher[] {
+  const namespaces = resolveAllServerNamespaceIds(prefix, serverNames);
+  const matchers: ServerReachMatcher[] = [];
+  for (const [serverName, ids] of namespaces) {
+    const sanitizedPrefix = sanitizeIdentifierSegment(`${prefix}_${serverName}`);
+    const truncatedStem =
+      sanitizedPrefix.length > MAX_HASHED_TOOL_STEM_LEN
+        ? sanitizedPrefix.slice(0, MAX_HASHED_TOOL_STEM_LEN)
+        : undefined;
+    // WHY: Exclude the bare `serverName` alias from script-word matching. Common server
+    // names like `tools`, `data`, `result`, or `code` appear as ordinary identifiers in
+    // unrelated codemode scripts; discovery helpers (`searchTools` / `describeNamespace`)
+    // already return `"all"`, while `<prefix>_<stem>` and `mcp__<stem>` stay unambiguous.
+    const prefixedAliases = ids.aliases.filter((alias) => alias !== serverName);
+    matchers.push({
+      serverName,
+      namespaceName: ids.name,
+      prefixedAliases,
+      sanitizedPrefix,
+      truncatedStem,
+      isDisambiguated: ids.name !== sanitizedPrefix,
+      isStemLoser: isCollidingServerStemLoser(serverName, serverNames),
+    });
+  }
+  return matchers;
+}
+
+function matchesDisambiguatedNamespace(word: string, matcher: ServerReachMatcher): boolean {
+  if (!matcher.isDisambiguated) return false;
+  return (
+    isWordAtBoundary(word, matcher.namespaceName) ||
+    matcher.prefixedAliases.some((alias) => isDoubleUnderscoreAliasMatch(word, alias))
+  );
+}
+
+function matchesServerWord(word: string, matcher: ServerReachMatcher): boolean {
+  if (
+    word === matcher.namespaceName ||
+    matcher.prefixedAliases.some((alias) => isDoubleUnderscoreAliasMatch(word, alias))
+  ) {
+    return true;
+  }
+  if (word.startsWith(`${matcher.sanitizedPrefix}_`)) {
+    // WHY: A colliding-stem loser (`my-srv` vs `my_srv`) forces SHA-256 hashing on every
+    // tool name (`ext_my_srv_echo_<hash>`), so unhashed `ext_my_srv_echo` belongs only
+    // to the winner while a pre-registration hashed tool name can belong to either peer.
+    return !matcher.isStemLoser || HASHED_TOOL_SUFFIX.test(word);
+  }
+  return matchesTruncatedStem(word, matcher.truncatedStem);
+}
+
+/** Safely normalize a `reachesTools(input)` value into `"all"` or non-empty word strings. */
+export function normalizeReachWords(reach: unknown): readonly string[] | "all" {
+  if (reach === "all") return "all";
+  // WHY: Guard against null, undefined, non-iterables, and non-"all" strings (a string is
+  // iterable char-by-char, which would split an invalid string into single-letter words).
+  if (reach === null || typeof reach !== "object") return [];
+  const iterator = (reach as { [Symbol.iterator]?: unknown })[Symbol.iterator];
+  if (typeof iterator !== "function") return [];
+  const words: string[] = [];
+  for (const item of reach as Iterable<unknown>) {
+    if (typeof item === "string" && item.length > 0) {
+      words.push(item);
+    }
+  }
+  return words;
+}
+
+/** Whether a `reachesTools(input)` result can plausibly match any existing or pending-stage MCP server. */
+export function mayReachAnyMcpServer(
+  reach: unknown,
+  prefix: string,
+  ownerOf: (tool: string) => string | undefined,
+): boolean {
+  const normalized = normalizeReachWords(reach);
+  if (normalized === "all") return true;
+  return normalized.some(
+    (word) =>
+      ownerOf(word) !== undefined ||
+      matchesToolPrefix(word, prefix) ||
+      word.startsWith("mcp__"),
+  );
+}
+
+function collectWordMatches(
+  word: string,
+  matchers: readonly ServerReachMatcher[],
+  ownerOf: (tool: string) => string | undefined,
+  matches: Set<string>,
+): void {
+  const owner = ownerOf(word);
+  if (owner !== undefined) {
+    matches.add(owner);
+    return;
+  }
+  const disambiguated = matchers.find((matcher) => matchesDisambiguatedNamespace(word, matcher));
+  if (disambiguated) {
+    matches.add(disambiguated.serverName);
+    return;
+  }
+  for (const matcher of matchers) {
+    if (matchesServerWord(word, matcher)) {
+      matches.add(matcher.serverName);
+    }
+  }
+}
+
 /** Match Pi's script words against the same peer set used for tool registration. */
 export function reachedServerNames(
-  reach: "all" | readonly string[],
+  reach: unknown,
   prefix: string,
   serverNames: readonly string[],
   ownerOf: (tool: string) => string | undefined,
 ): readonly string[] {
-  if (reach === "all") return serverNames;
-  // A disambiguated namespace contains the entire unsuffixed peer name.
-  const namespaces = [...resolveAllServerNamespaceIds(prefix, serverNames)]
-    .sort(([, a], [, b]) => b.name.length - a.name.length);
+  const normalized = normalizeReachWords(reach);
+  if (normalized === "all") return serverNames;
+  if (normalized.length === 0 || serverNames.length === 0) return [];
+  const matchers = buildServerReachMatchers(prefix, serverNames);
   const matches = new Set<string>();
-  for (const word of reach) {
-    // WHY: collision and truncation hashes on tool names differ from namespace hashes.
-    const match = ownerOf(word) ?? namespaces.find(([, ids]) =>
-      word.includes(ids.name) || ids.aliases.includes(word),
-    )?.[0];
-    if (match !== undefined) matches.add(match);
+  for (const word of normalized) {
+    collectWordMatches(word, matchers, ownerOf, matches);
   }
   return [...matches];
 }

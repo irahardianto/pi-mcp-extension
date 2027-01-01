@@ -58,6 +58,7 @@ import {
   createMcpClient,
   startHealthCheck,
   AttemptWaits,
+  type AttemptWaitOptions,
   type FormattedServerLog,
 } from "./mcp-client.js";
 import { runInitialToolDiscovery } from "./tool-discovery.js";
@@ -405,17 +406,30 @@ export class ServerManager {
     }
   }
 
+  /** Whether any server currently has a connect, background recovery, or HTTP 404 recovery in flight. */
+  hasInFlightWork(): boolean {
+    return Array.from(this.servers.values()).some(
+      (server) => this._getInFlightWork(server) !== undefined,
+    );
+  }
+
   /** Observe only work already in progress. Never initiate a connection or request auth. */
   async waitForInFlight(
     serverNames: Iterable<string>,
-    options: { signal?: AbortSignal | undefined; timeoutMs: number },
+    options: AttemptWaitOptions,
   ): Promise<void> {
     // Keep the original entries across awaits, even if a later session reuses a name.
-    const servers = Array.from(serverNames, (name) => this.servers.get(name));
+    const servers = Array.from(serverNames, (name) => this.servers.get(name)).filter(
+      (server): server is ManagedServer => server !== undefined,
+    );
     await this.attemptWaits.wait(
-      () => servers.flatMap((server) => server?.recovery ?? server?.attempt ?? []),
+      () => servers.flatMap((server) => this._getInFlightWork(server) ?? []),
       options,
     );
+  }
+
+  private _getInFlightWork(server: ManagedServer): Promise<void> | undefined {
+    return this.httpSessions.getActiveRecovery(server) ?? server.recovery ?? server.attempt;
   }
 
   async stopServer(name: string): Promise<void> {
@@ -685,6 +699,10 @@ export class ServerManager {
     server.retryCount = 0;
     server.lastError = null;
     server.pendingAuthChallenge = undefined;
+    // WHY: Once the replacement client is ready, the recovery that created it has succeeded;
+    // clearing server.recovery before onServerReady/startServer return ensures an immediate
+    // stream error on the new client is never suppressed by the unwinding previous recovery.
+    server.recovery = undefined;
     // WHY: Fire only after the server is observably ready with a cleared lastError, so a
     // listener that repaints session state never sees a half-transitioned server.
     this.onServerReady?.(server.name);
@@ -752,6 +770,39 @@ export class ServerManager {
   // ToolBridge.execute() observe the original transport/401 error (and run
   // handleUnauthorizedServerError if applicable) before client.close() rejects
   // pending requests with "Connection closed".
+  private _clearRecovery(server: ManagedServer, target: Promise<void>): void {
+    if (server.recovery === target) {
+      server.recovery = undefined;
+    }
+  }
+
+  private async _runScheduledRecovery(params: {
+    server: ManagedServer;
+    errorGeneration: number;
+    client: Client;
+    signal: AbortSignal;
+    cwd: string;
+    shutdownOptions?: ShutdownOptions | undefined;
+    getTracked: () => Promise<void>;
+  }): Promise<void> {
+    const { server, errorGeneration, client, signal, cwd, shutdownOptions, getTracked } = params;
+    await nextTurn();
+    if (
+      (server.generation ?? 0) !== errorGeneration ||
+      server.state !== "ready" ||
+      signal.aborted ||
+      server.client !== client
+    ) {
+      return;
+    }
+    const restarting = this._restart(server, server.cwd ?? cwd, shutdownOptions);
+    // WHY: _restart()'s synchronous _shutdown() clears server.recovery; restore the same
+    // scheduled promise identity so callers waiting since before nextTurn() share
+    // AttemptWaits expiry with callers arriving during teardown or reconnect.
+    server.recovery = getTracked();
+    await restarting;
+  }
+
   private _scheduleErrorRecovery(
     server: ManagedServer,
     client: Client,
@@ -759,18 +810,25 @@ export class ServerManager {
     cwd: string,
     shutdownOptions?: ShutdownOptions,
   ): void {
+    // WHY: Multiple stream errors on the same tick (e.g. concurrent POST + GET failure)
+    // must not schedule duplicate recoveries or overwrite the tracked recovery promise.
+    if (server.recovery !== undefined) return;
     const errorGeneration = server.generation ?? 0;
-    server.recovery = nextTurn().then(() => {
-      if (
-        (server.generation ?? 0) !== errorGeneration ||
-        server.state !== "ready" ||
-        signal.aborted ||
-        server.client !== client
-      ) {
-        return;
-      }
-      return this._recover(server, server.cwd ?? cwd, shutdownOptions);
+    let scheduled!: Promise<void>;
+    scheduled = this._runScheduledRecovery({
+      server,
+      errorGeneration,
+      client,
+      signal,
+      cwd,
+      shutdownOptions,
+      getTracked: () => scheduled,
+    }).finally(() => {
+      // WHY: Clear even when the guard above bails out (e.g. superseded by abort or
+      // HTTP 404 recovery), so a settled promise never lingers and shadows later attempts.
+      this._clearRecovery(server, scheduled);
     });
+    server.recovery = scheduled;
   }
 
   private _handleClientError(
@@ -1158,7 +1216,7 @@ export class ServerManager {
     try {
       await recovery;
     } finally {
-      if (server.recovery === recovery) server.recovery = undefined;
+      this._clearRecovery(server, recovery);
     }
   }
 

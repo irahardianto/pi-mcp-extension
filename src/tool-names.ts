@@ -8,7 +8,7 @@ import type { McpToolDefinition } from "./tool-discovery.js";
 import { compareCodePoints } from "./tool-order.js";
 
 export const MAX_TOOL_NAME_LEN = 64;
-const MAX_HASHED_TOOL_STEM_LEN = MAX_TOOL_NAME_LEN - 9;
+export const MAX_HASHED_TOOL_STEM_LEN = MAX_TOOL_NAME_LEN - 9;
 
 /** Built-in Pi management tool names registered outside `ToolBridge.toolOwners` (#332). */
 export const MANAGEMENT_TOOL_NAMES = {
