@@ -6,6 +6,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.18.2] - 2027-01-01
+
 ### Fixed
 - Give recovering and newly registered MCP servers up to two seconds to finish tool discovery before `codemode`, `tool_search`, resource tools, or direct MCP calls run. The wait never starts an idle server (#324).
 
