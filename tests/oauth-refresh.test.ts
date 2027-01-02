@@ -146,6 +146,7 @@ async function startRotatingRefreshServer(opts: RotatingRefreshServerOptions) {
         const rt = params.get("refresh_token") ?? "";
         refreshTokensReceived.push(rt);
         await opts.onRefreshRequest?.(refreshTokensReceived.length, rt);
+        if (res.destroyed || res.writableEnded || res.socket?.destroyed) return;
 
         if (opts.failRefreshWithStatus !== undefined) {
           res.writeHead(opts.failRefreshWithStatus, { "content-type": "application/json" });
@@ -1773,7 +1774,10 @@ describe("concurrent OAuth 401 refresh serialization & provider rotation safety"
       lifecycle: "lazy",
       auth: { type: "oauth", clientId: "refresh-client" },
     };
+    let transport: ReturnType<typeof createTransport> | undefined;
+    let startPromise: Promise<void> | undefined;
     let observer: ReturnType<typeof createTransport> | undefined;
+    let observerStart: Promise<void> | undefined;
     try {
       await seedOAuthState({
         storageDir: dir,
@@ -1783,36 +1787,58 @@ describe("concurrent OAuth 401 refresh serialization & provider rotation safety"
       });
       server.revokeAccessTokens();
 
-      const transport = createTransport("srv", config, undefined, dir);
+      transport = createTransport("srv", config, undefined, dir);
       const errorsAfterClose: unknown[] = [];
       let closed = false;
       transport.onerror = (err) => {
         if (closed) errorsAfterClose.push(err);
       };
 
-      const startPromise = transport.start();
-      await refreshStarted.promise;
+      const initialStart = transport.start();
+      startPromise = initialStart;
+      const initialRace = await Promise.race([
+        refreshStarted.promise.then(() => ({ kind: "refresh-started" as const })),
+        initialStart.then(
+          () => ({ kind: "started" as const }),
+          (err: unknown) => ({ kind: "rejected" as const, err }),
+        ),
+      ]);
+      assert.deepEqual(initialRace, { kind: "refresh-started" });
 
       closed = true;
       await transport.close();
-      await assert.rejects(() => startPromise, /SSE transport closed before endpoint event/);
+      await assert.rejects(() => initialStart, /SSE transport closed before endpoint event/);
+      assert.equal(server.requestCounts.get, 1);
 
       // WHY: close() does not stop the shared refresh, which still rewrites the state file in `dir`.
       // A second transport sending the same Bearer token cannot fail with AuthRequiredError before that
       // refresh has settled, so its rejection signals that `dir` is no longer being written.
       const second = createTransport("srv", config, undefined, dir);
       observer = second;
-      const observerRejected = assert.rejects(() => second.start(), AuthRequiredError);
-      assert.equal(await Promise.race([secondGetReached.promise, observerRejected]), "tok-1");
+      const secondStart = second.start();
+      observerStart = secondStart;
+      const observerRace = await Promise.race([
+        secondGetReached.promise.then((bearer) => ({ kind: "get" as const, bearer })),
+        secondStart.then(
+          () => ({ kind: "started" as const }),
+          (err: unknown) => ({ kind: "rejected" as const, err }),
+        ),
+      ]);
+      assert.deepEqual(observerRace, { kind: "get", bearer: "tok-1" });
 
       // Now let the in-flight POST /token reject; closed guard & aborted signal must suppress onerror
       releaseRefresh.resolve();
-      await observerRejected;
+      await assert.rejects(() => secondStart, AuthRequiredError);
+      assert.equal(server.requestCounts.get, 2);
       assert.deepEqual(server.refreshTokensReceived, ["rt-1"]);
+      assert.equal((await getAuthStatus("srv", dir))?.hasTokens, false);
       assert.deepEqual(errorsAfterClose, []);
     } finally {
+      await transport?.close();
       await observer?.close();
+      await Promise.allSettled([startPromise, observerStart]);
       await server.close();
+      releaseRefresh.resolve();
       await rm(dir, { recursive: true, force: true });
     }
   });
