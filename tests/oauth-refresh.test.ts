@@ -84,6 +84,7 @@ interface RotatingRefreshServerOptions {
 async function startRotatingRefreshServer(opts: RotatingRefreshServerOptions) {
   let base = "";
   let tokenSeq = 1;
+  let closing = false;
   let rejectAllAccessTokens = opts.rejectAllAccessTokens === true;
   const validAccessTokens = new Map<string, string>();
   const validRefreshTokens = new Map<string, string>();
@@ -91,6 +92,8 @@ async function startRotatingRefreshServer(opts: RotatingRefreshServerOptions) {
   const requestCounts = { get: 0, post: 0 };
   const sseClients = new Set<ServerResponse>();
   const customHeadersSeen: Array<string | undefined> = [];
+  const isResponseClosed = (res: ServerResponse): boolean =>
+    res.destroyed || res.writableEnded || !res.socket || res.socket.destroyed;
 
   validAccessTokens.set("tok-1", "read admin");
   validRefreshTokens.set("rt-1", "read admin");
@@ -146,7 +149,7 @@ async function startRotatingRefreshServer(opts: RotatingRefreshServerOptions) {
         const rt = params.get("refresh_token") ?? "";
         refreshTokensReceived.push(rt);
         await opts.onRefreshRequest?.(refreshTokensReceived.length, rt);
-        if (res.destroyed || res.writableEnded || res.socket?.destroyed) return;
+        if (closing || isResponseClosed(res)) return;
 
         if (opts.failRefreshWithStatus !== undefined) {
           res.writeHead(opts.failRefreshWithStatus, { "content-type": "application/json" });
@@ -327,7 +330,14 @@ async function startRotatingRefreshServer(opts: RotatingRefreshServerOptions) {
 
       res.writeHead(404);
       res.end("Not found");
-    })();
+    })().catch((err: unknown) => {
+      if (closing || req.destroyed || isResponseClosed(res)) {
+        // WHY: server.closeAllConnections() aborts in-flight sockets (e.g., mid-readBody during
+        // failure-path teardown); ignore expected teardown aborts while surfacing real handler bugs.
+        return;
+      }
+      throw err instanceof Error ? err : new Error(String(err));
+    });
   });
 
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
@@ -356,6 +366,7 @@ async function startRotatingRefreshServer(opts: RotatingRefreshServerOptions) {
       rejectAllAccessTokens = flag;
     },
     close: async () => {
+      closing = true;
       for (const client of sseClients) {
         client.end();
       }
@@ -1755,30 +1766,32 @@ describe("concurrent OAuth 401 refresh serialization & provider rotation safety"
     const releaseRefresh = createDeferred<void>();
     const secondGetReached = createDeferred<string | undefined>();
     let sseGets = 0;
-    const server = await startRotatingRefreshServer({
-      transport: "sse",
-      revokeAllRefreshTokens: true,
-      onSseGet: (bearer) => {
-        sseGets += 1;
-        if (sseGets === 2) secondGetReached.resolve(bearer);
-      },
-      onRefreshRequest: async () => {
-        refreshStarted.resolve();
-        await releaseRefresh.promise;
-      },
-    });
-    const config: ServerConfig = {
-      transport: "sse",
-      url: server.mcpUrl,
-      args: [],
-      lifecycle: "lazy",
-      auth: { type: "oauth", clientId: "refresh-client" },
-    };
+    let server: Awaited<ReturnType<typeof startRotatingRefreshServer>> | undefined;
     let transport: ReturnType<typeof createTransport> | undefined;
     let startPromise: Promise<void> | undefined;
     let observer: ReturnType<typeof createTransport> | undefined;
     let observerStart: Promise<void> | undefined;
+    let hasPrimaryError = false;
     try {
+      server = await startRotatingRefreshServer({
+        transport: "sse",
+        revokeAllRefreshTokens: true,
+        onSseGet: (bearer) => {
+          sseGets += 1;
+          if (sseGets === 2) secondGetReached.resolve(bearer);
+        },
+        onRefreshRequest: async () => {
+          refreshStarted.resolve();
+          await releaseRefresh.promise;
+        },
+      });
+      const config: ServerConfig = {
+        transport: "sse",
+        url: server.mcpUrl,
+        args: [],
+        lifecycle: "lazy",
+        auth: { type: "oauth", clientId: "refresh-client" },
+      };
       await seedOAuthState({
         storageDir: dir,
         serverName: "srv",
@@ -1833,13 +1846,31 @@ describe("concurrent OAuth 401 refresh serialization & provider rotation safety"
       assert.deepEqual(server.refreshTokensReceived, ["rt-1"]);
       assert.equal((await getAuthStatus("srv", dir))?.hasTokens, false);
       assert.deepEqual(errorsAfterClose, []);
+    } catch (err) {
+      hasPrimaryError = true;
+      throw err;
     } finally {
-      await transport?.close();
-      await observer?.close();
+      const cleanupErrors: Error[] = [];
+      const runCleanup = async (step: () => Promise<void> | void): Promise<void> => {
+        try {
+          await step();
+        } catch (err) {
+          cleanupErrors.push(err instanceof Error ? err : new Error(String(err)));
+        }
+      };
+      await runCleanup(() => transport?.close());
+      await runCleanup(() => observer?.close());
       await Promise.allSettled([startPromise, observerStart]);
-      await server.close();
+      await runCleanup(() => server?.close());
       releaseRefresh.resolve();
-      await rm(dir, { recursive: true, force: true });
+      await runCleanup(() => rm(dir, { recursive: true, force: true }));
+      if (!hasPrimaryError && cleanupErrors.length > 0) {
+        const firstCleanupError = cleanupErrors[0];
+        if (cleanupErrors.length === 1 && firstCleanupError) {
+          throw firstCleanupError;
+        }
+        throw new AggregateError(cleanupErrors, "Teardown failed");
+      }
     }
   });
 });
