@@ -65,6 +65,8 @@ interface RotatingRefreshServerOptions {
   onUnauthorizedPost?: (body: string, bearer: string | undefined) => Promise<void> | void;
   /** Optional hook called on GET /mcp (Streamable HTTP SSE probe) before checking auth. */
   onStreamableGet?: () => Promise<void> | void;
+  /** Optional hook called on each GET /sse with its Bearer token, before checking auth. */
+  onSseGet?: (bearer: string | undefined) => void;
   /** When true, /token refresh responses omit `scope` (RFC 6749 §6). */
   refreshOmitsScope?: boolean;
   /** When true, all refresh_token requests return 400 invalid_grant. */
@@ -283,6 +285,7 @@ async function startRotatingRefreshServer(opts: RotatingRefreshServerOptions) {
 
       if (opts.transport === "sse" && pathname === "/sse" && req.method === "GET") {
         requestCounts.get += 1;
+        opts.onSseGet?.(bearer);
         if (!isValidToken || rejectAllAccessTokens) {
           send401();
           return;
@@ -1749,9 +1752,15 @@ describe("concurrent OAuth 401 refresh serialization & provider rotation safety"
     const dir = await mkdtemp(join(tmpdir(), "pi-mcp-oauth-sse-close-race-"));
     const refreshStarted = createDeferred<void>();
     const releaseRefresh = createDeferred<void>();
+    const secondGetReached = createDeferred<string | undefined>();
+    let sseGets = 0;
     const server = await startRotatingRefreshServer({
       transport: "sse",
       revokeAllRefreshTokens: true,
+      onSseGet: (bearer) => {
+        sseGets += 1;
+        if (sseGets === 2) secondGetReached.resolve(bearer);
+      },
       onRefreshRequest: async () => {
         refreshStarted.resolve();
         await releaseRefresh.promise;
@@ -1764,6 +1773,7 @@ describe("concurrent OAuth 401 refresh serialization & provider rotation safety"
       lifecycle: "lazy",
       auth: { type: "oauth", clientId: "refresh-client" },
     };
+    let observer: ReturnType<typeof createTransport> | undefined;
     try {
       await seedOAuthState({
         storageDir: dir,
@@ -1787,11 +1797,21 @@ describe("concurrent OAuth 401 refresh serialization & provider rotation safety"
       await transport.close();
       await assert.rejects(() => startPromise, /SSE transport closed before endpoint event/);
 
+      // WHY: close() does not stop the shared refresh, which still rewrites the state file in `dir`.
+      // A second transport sending the same Bearer token cannot fail with AuthRequiredError before that
+      // refresh has settled, so its rejection signals that `dir` is no longer being written.
+      const second = createTransport("srv", config, undefined, dir);
+      observer = second;
+      const observerRejected = assert.rejects(() => second.start(), AuthRequiredError);
+      assert.equal(await Promise.race([secondGetReached.promise, observerRejected]), "tok-1");
+
       // Now let the in-flight POST /token reject; closed guard & aborted signal must suppress onerror
       releaseRefresh.resolve();
-      await new Promise((r) => setTimeout(r, 30));
+      await observerRejected;
+      assert.deepEqual(server.refreshTokensReceived, ["rt-1"]);
       assert.deepEqual(errorsAfterClose, []);
     } finally {
+      await observer?.close();
       await server.close();
       await rm(dir, { recursive: true, force: true });
     }
